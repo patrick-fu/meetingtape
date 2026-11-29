@@ -1,4 +1,5 @@
 import Foundation
+@testable import MeetingTapeTranscription
 import XCTest
 @testable import MeetingTapeDesktop
 
@@ -63,5 +64,21 @@ final class RecordingClientTests: XCTestCase {
         XCTAssertEqual(TranscriptSection.statusText(for: "waitingForRecording"), "录音优先，转写等待中")
         XCTAssertEqual(TranscriptSection.statusText(for: "queued"), "排队等待转写中")
         XCTAssertEqual(TranscriptSection.statusText(for: "running"), "正在转写")
+    }
+
+    func testTranscriptSectionActiveRunScopesAlertsToSelectedModel() {
+        var qwen = TranscriptRun(model: .qwen, revision: "r1", sources: [.system, .microphone])
+        qwen.sources[0].state = .succeeded; qwen.sources[1].state = .succeeded
+        var moss = TranscriptRun(model: .moss, revision: "r2", sources: [.system, .microphone])
+        moss.sources[0].state = .partial; moss.sources[0].error = "1 个音频块跳过"
+        moss.sources[1].state = .succeeded
+        let task = TranscriptionTask(schemaVersion: 2, id: UUID().uuidString.lowercased(), inputPath: "/fixture.m4a", inputSHA256: "hash", duration: 60, createdAt: "2026-11-29T00:00:00Z", primaryModel: .qwen, runs: [qwen, moss], recognitionMode: .separate, nativeSourceMapping: true)
+
+        XCTAssertEqual(TranscriptSection.activeRun(in: task, reading: nil)?.model, .qwen)
+        XCTAssertEqual(TranscriptSection.activeRun(in: task, reading: .qwen)?.sources.filter { $0.state == .failed || $0.state == .partial }.count, 0)
+        XCTAssertEqual(TranscriptSection.activeRun(in: task, reading: .moss)?.model, .moss)
+        XCTAssertEqual(TranscriptSection.activeRun(in: task, reading: .moss)?.sources.filter { $0.state == .failed || $0.state == .partial }.count, 1)
+        // Switching to a task that does not contain the previously selected model falls back to primary.
+        XCTAssertEqual(TranscriptSection.activeRun(in: task, reading: .doubao)?.model, .qwen)
     }
 }

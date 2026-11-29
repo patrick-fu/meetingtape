@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import resource
 import stat
 import sys
@@ -115,6 +116,17 @@ def normalize_segments(segments, duration: float) -> list[dict]:
     return sorted(normalized, key=lambda item: (item["start"], item["end"]))
 
 
+_MOSS_TAG_RE = re.compile(r"\[(?:\d+\.\d+|S\d+)\]")
+_MOSS_TRAILING_TAG_RE = re.compile(r"\[(?:\d+(?:\.\d*)?|S\d*)?\s*$")
+
+
+def strip_moss_tags(value: str) -> str:
+    cleaned = _MOSS_TAG_RE.sub(" ", value or "")
+    cleaned = _MOSS_TRAILING_TAG_RE.sub("", cleaned)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
 def transcribe(family: str, model_path: Path, samples, duration: float) -> dict:
     if family == "qwen":
         from mlx_audio.stt import load
@@ -151,7 +163,7 @@ def transcribe(family: str, model_path: Path, samples, duration: float) -> dict:
                     "raw": json_value(result)}
         parsed = parse_transcript(result.text)
         segments = normalize_segments(parsed, duration)
-        text = "\n".join(item.text for item in parsed) if parsed else result.text
+        text = "\n".join(item.text for item in parsed) if parsed else strip_moss_tags(result.text)
         if len(segments) != len(parsed):
             segments = []
         precision = "segment" if segments else "chunk"
