@@ -137,24 +137,31 @@ import Testing
     #expect(TranscriptSource.microphone.segmentID(TranscriptSource.microphone.nextSegmentIndex(after: micSegments)) == 141)
 }
 
-private func writeWAV(at url: URL, chunkAmplitudes: [Int16]) throws {
-    let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+private func writeWAV(at url: URL, chunkAmplitudes: [Int16], sampleRate: Int, tailFrames: Int) throws {
+    let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(sampleRate), channels: 1, interleaved: true)!
     let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
-    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000)!
-    buffer.frameLength = 16000
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleRate))!
+    buffer.frameLength = buffer.frameCapacity
     for amplitude in chunkAmplitudes {
         if let channel = buffer.int16ChannelData?[0] {
-            for i in 0..<16000 { channel[i] = (i % 2 == 0) ? amplitude : -amplitude }
+            channel.initialize(repeating: amplitude, count: sampleRate)
         }
         for _ in 0..<30 { try file.write(from: buffer) }
     }
+    if tailFrames > 0 {
+        buffer.frameLength = AVAudioFrameCount(tailFrames)
+        buffer.int16ChannelData![0].initialize(repeating: 0, count: tailFrames)
+        try file.write(from: buffer)
+    }
 }
 
-private func makeMockLocalTask(root: URL, seconds: Int, scriptBody: String, chunkAmplitudes: [Int16]? = nil) throws -> (TranscriptionStore, TranscriptionTask, URL) {
+private func makeMockLocalTask(root: URL, seconds: Int, scriptBody: String, chunkAmplitudes: [Int16]? = nil,
+                               sampleRate: Int = 16_000, tailFrames: Int = 0) throws -> (TranscriptionStore, TranscriptionTask, URL) {
     let store = try TranscriptionStore(root: root.appendingPathComponent("store"))
     let audio = root.appendingPathComponent("input.wav")
     let chunks = Int(ceil(Double(seconds) / 30.0))
-    try writeWAV(at: audio, chunkAmplitudes: chunkAmplitudes ?? Array(repeating: 1000, count: chunks))
+    try writeWAV(at: audio, chunkAmplitudes: chunkAmplitudes ?? Array(repeating: 1000, count: chunks),
+                 sampleRate: sampleRate, tailFrames: tailFrames)
     let modelDir = root.appendingPathComponent("model")
     try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
     try Data("{}".utf8).write(to: modelDir.appendingPathComponent("config.json"))
@@ -165,7 +172,7 @@ private func makeMockLocalTask(root: URL, seconds: Int, scriptBody: String, chun
     try Data("# mock\n".utf8).write(to: runner)
     let installation = LocalInstallation(family: "moss", profile: "low-memory", python: python.path, model: modelDir.path, revision: "fixture", repository: "fixture", runtimeVersion: "fixture", ready: true)
     let run = TranscriptRun(model: .moss, installation: installation, revision: "fixture", sources: [.merged])
-    let task = TranscriptionTask(schemaVersion: 2, id: UUID().uuidString.lowercased(), inputPath: audio.path, inputSHA256: try TranscriptionStore.fingerprint(audio), duration: Double(seconds), createdAt: "2026-11-26T00:00:00Z", primaryModel: .moss, runs: [run], recognitionMode: .merged, nativeSourceMapping: false)
+    let task = TranscriptionTask(schemaVersion: 2, id: UUID().uuidString.lowercased(), inputPath: audio.path, inputSHA256: try TranscriptionStore.fingerprint(audio), duration: try TranscriptionAudio.duration(audio), createdAt: "2026-11-26T00:00:00Z", primaryModel: .moss, runs: [run], recognitionMode: .merged, nativeSourceMapping: false)
     try TranscriptionStore.directory(store.taskDirectory(task.id))
     try store.save(task)
     return (store, task, runner)
@@ -323,4 +330,34 @@ private func makeMockLocalTask(root: URL, seconds: Int, scriptBody: String, chun
     let result = try store.result(task.id, model: .moss)
     #expect(!result.partial)
     #expect(result.segments.map(\.text) == ["安静人声原文"])
+}
+
+@Test(arguments: [(48_000, 1), (48_000, 2), (44_100, 1)])
+func downsampledTailCompletesWithoutLosingFirstChunk(sampleRate: Int, tailFrames: Int) throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-resample-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let script = """
+    #!/bin/sh
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --audio) case "$2" in *-0.wav) ;; *) exit 1 ;; esac; shift 2 ;;
+        --output) output="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    echo '{"text":"第一块正文","segments":[],"timestampPrecision":"chunk"}' > "$output"
+    """
+    let (store, task, runner) = try makeMockLocalTask(root: root, seconds: 30, scriptBody: script,
+                                                      sampleRate: sampleRate, tailFrames: tailFrames)
+    let audio = URL(fileURLWithPath: task.inputPath)
+    #expect(try AVAudioFile(forReading: audio).length == 30 * sampleRate + tailFrames)
+    let tail = root.appendingPathComponent("tail.wav")
+    #expect(try !TranscriptionAudio.prepare(audio, destination: tail, start: 30, duration: task.duration - 30))
+    #expect(try AVAudioFile(forReading: tail).length == (tailFrames == 2 ? 1 : 0))
+
+    try TranscriptionManager.work(task.id, store: store, runner: runner)
+    let source = try store.task(task.id).runs[0].sources[0]
+    #expect(source.state == .succeeded)
+    #expect(source.completedChunks == 2)
+    #expect(try store.result(task.id, model: .moss).segments.map(\.text) == ["第一块正文"])
 }

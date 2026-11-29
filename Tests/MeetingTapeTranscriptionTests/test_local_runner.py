@@ -66,13 +66,13 @@ class LocalRunnerTests(unittest.TestCase):
 
 
 class MossRunnerTests(unittest.TestCase):
-    def transcribe(self, generate, parsed, duration=30.0):
+    def transcribe(self, generate, parsed, duration=30.0, parse=None):
         inference = ModuleType('moss_transcribe_diarize.inference_utils')
         inference.DEFAULT_PROMPT = 'transcribe'
         model = ModuleType('moss_transcribe_diarize.mlx.model')
         model.load_model = lambda *_args, **_kwargs: SimpleNamespace(generate=generate)
         parser = ModuleType('moss_transcribe_diarize.transcript_parser')
-        parser.parse_transcript = lambda _: parsed
+        parser.parse_transcript = parse or (lambda _: parsed)
         with patch.dict(sys.modules, {
             'moss_transcribe_diarize': ModuleType('moss_transcribe_diarize'),
             'moss_transcribe_diarize.mlx': ModuleType('moss_transcribe_diarize.mlx'),
@@ -132,9 +132,102 @@ class MossRunnerTests(unittest.TestCase):
             text='[0.00][S01]Hello[1.00]\n[1.00][S02]World[2.00]', generation_tokens=20), [])
         self.assertEqual(multiline['text'], 'Hello\nWorld')
 
-        plain = self.transcribe(lambda *_args, **_kwargs: SimpleNamespace(
-            text='We checked [100] items.', generation_tokens=10), [])
-        self.assertEqual(plain['text'], 'We checked [100] items.')
+        for raw in (
+            '[0][S01][1]',
+            '[0][S01][1][2][S02][3]',
+        ):
+            result = self.transcribe(lambda *_args, _r=raw, **_kwargs: SimpleNamespace(
+                text=_r, generation_tokens=20), [])
+            self.assertEqual(result['text'], '')
+            self.assertEqual(result['segments'], [])
+            self.assertNotIn('error', result)
+
+        for plain_text in (
+            'We checked [100] items.',
+            'We use [S01] and [3.14] today.',
+            '[S3] bucket',
+        ):
+            plain = self.transcribe(lambda *_args, _t=plain_text, **_kwargs: SimpleNamespace(
+                text=_t, generation_tokens=10), [])
+            self.assertEqual(plain['text'], plain_text)
+
+        unclosed_with_brackets = self.transcribe(lambda *_args, **_kwargs: SimpleNamespace(
+            text='[0.00][S01]请核对依赖版本 [1.23] 后再发布', generation_tokens=20), [])
+        self.assertEqual(unclosed_with_brackets['text'], '请核对依赖版本 [1.23] 后再发布')
+
+        unclosed_with_speaker_literal = self.transcribe(lambda *_args, **_kwargs: SimpleNamespace(
+            text='[0.00][S01] Check [S3] bucket and [3.14] today.', generation_tokens=20), [])
+        self.assertEqual(unclosed_with_speaker_literal['text'], 'Check [S3] bucket and [3.14] today.')
+
+    def check_moss_text_boundaries(self, parse=None):
+        first = SimpleNamespace(start=0, end=1, speaker='S01', text='第一句')
+        late = SimpleNamespace(start=30.05, end=30.08, speaker='S01', text='丙')
+        closed = '[0.00][S01]第一句[1.00]'
+        for raw, parsed, expected, precision in (
+            ('[0.00][S01', [], '', 'chunk'),
+            ('[0.00][S0', [], '', 'chunk'),
+            ('[0.00][1.00]', [], '', 'chunk'),
+            ('[100]', [], '[100]', 'chunk'),
+            ('We checked [100] items.', [], 'We checked [100] items.', 'chunk'),
+            ('We use [S01] and [3.14] today.', [], 'We use [S01] and [3.14] today.', 'chunk'),
+            ('[S3] bucket', [], '[S3] bucket', 'chunk'),
+            ('[0.00][S01][100] 个任务', [], '[100] 个任务', 'chunk'),
+            ('[0.00][S01]编号\n[100]\n继续', [], '编号\n[100]\n继续', 'chunk'),
+            ('[0.00]\n[S01]你好', [], '你好', 'chunk'),
+            ('[0.00][S01]请核对依赖版本 [1.23] 后再发布', [], '请核对依赖版本 [1.23] 后再发布', 'chunk'),
+            ('[0.00][S01] Check [S3] bucket and [3.14] today.', [], 'Check [S3] bucket and [3.14] today.', 'chunk'),
+            (closed + '[30.05][S01]丙[30.08]', [first, late], '第一句\n丙', 'chunk'),
+            (closed + '[1.00][S02]末尾决定延期', [first], '第一句\n末尾决定延期', 'chunk'),
+            (closed + '[101.', [first], '第一句', 'segment'),
+            (closed + '[1.50][S0', [first], '第一句', 'segment'),
+        ):
+            with self.subTest(raw=raw):
+                result = self.transcribe(lambda *_args, **_kwargs: SimpleNamespace(
+                    text=raw, generation_tokens=20), parsed, parse=parse)
+                self.assertEqual(result['text'], expected)
+                self.assertEqual(result['timestampPrecision'], precision)
+                self.assertEqual([seg['text'] for seg in result['segments']],
+                                 [first.text] if precision == 'segment' else [])
+
+    def test_moss_text_boundaries(self):
+        self.check_moss_text_boundaries()
+
+    def test_installed_moss_parser_text_boundaries(self):
+        try:
+            from moss_transcribe_diarize.transcript_parser import parse_transcript
+        except ModuleNotFoundError as error:
+            if error.name != 'moss_transcribe_diarize':
+                raise
+            self.skipTest('MOSS runtime is not installed')
+        self.check_moss_text_boundaries(parse_transcript)
+
+    def test_parsed_tag_only_segments_are_discarded_while_real_speech_is_kept(self):
+        # Mirrors real moss_transcribe_diarize.transcript_parser outputs on malformed tag sequences:
+        # e.g. '[0.00][S01][S02][1.00]' -> segment text '[S02]'
+        # and '[2.12][S01][2.62][3.12][S01][1.50][3.62][101.' -> segment text '[1.50]'
+        for raw, fake_parsed in (
+            ('[0.00][S01][S02][1.00]',
+             [SimpleNamespace(start=0.0, end=1.0, speaker='S01', text='[S02]')]),
+            ('[2.12][S01][2.62][3.12][S01][1.50][3.62][101.',
+             [SimpleNamespace(start=3.12, end=3.62, speaker='S01', text='[1.50]')]),
+        ):
+            result = self.transcribe(lambda *_args, _r=raw, **_kwargs: SimpleNamespace(
+                text=_r, generation_tokens=30), fake_parsed)
+            self.assertEqual(result['text'], '')
+            self.assertEqual(result['segments'], [])
+            self.assertNotIn('error', result)
+
+        mixed = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(
+                text='[0.00][S01][S02][1.00][1.00][S02]真正的话[2.00]', generation_tokens=30),
+            [
+                SimpleNamespace(start=0.0, end=1.0, speaker='S01', text='[S02]'),
+                SimpleNamespace(start=1.0, end=2.0, speaker='S02', text='真正的话'),
+            ],
+        )
+        self.assertEqual(mixed['text'], '真正的话')
+        self.assertEqual([seg['text'] for seg in mixed['segments']], ['真正的话'])
+        self.assertEqual(mixed['timestampPrecision'], 'segment')
 
 
 if __name__ == '__main__':
