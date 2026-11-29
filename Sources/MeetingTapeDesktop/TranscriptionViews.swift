@@ -9,15 +9,16 @@ struct TranscriptSection: View {
     @State private var reading: TranscriptModel?
     @State private var expanded: Set<Int> = []
     private var task: TranscriptionTask? { transcription.task(for: item.url.path) }
+    private var activeRun: TranscriptRun? { task.flatMap { Self.activeRun(in: $0, reading: reading) } }
     private var results: [TranscriptModel: TranscriptResult] { task.flatMap { transcription.results[$0.id] } ?? [:] }
-    private var result: TranscriptResult? { results[reading ?? task?.primaryModel ?? .qwen] }
+    private var result: TranscriptResult? { results[activeRun?.model ?? reading ?? task?.primaryModel ?? .qwen] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
                 Text("语音转写").font(.system(size: 17, weight: .semibold))
                 Spacer()
-                if let task { TranscriptExportButton(item: item, primary: task.id + ":" + (reading ?? task.primaryModel).rawValue) }
+                if let task { TranscriptExportButton(item: item, primary: task.id + ":" + (activeRun?.model ?? task.primaryModel).rawValue) }
                 if let task, !task.finished { ProgressView().controlSize(.small); Text(Self.statusText(for: task.state)).font(.system(size: 11)).foregroundStyle(.secondary) }
             }
             HStack(spacing: 15) {
@@ -41,13 +42,17 @@ struct TranscriptSection: View {
                             HStack(spacing: 5) {
                                 Text(run.model.name)
                                 if run.model == task.primaryModel { Text("主稿").font(.system(size: 9)) }
-                                if run.state == .failed || run.state == .partial { Image(systemName: "exclamationmark.circle") }
+                                if run.state == .failed || run.state == .partial {
+                                    Image(systemName: "exclamationmark.circle")
+                                        .foregroundStyle(.orange)
+                                        .accessibilityLabel(run.state == .failed ? "转写失败" : "部分完成")
+                                }
                             }.font(.system(size: 11)).padding(.horizontal, 10).padding(.vertical, 6)
-                                .background((reading ?? task.primaryModel) == run.model ? Color.accentColor.opacity(0.1) : Color.primary.opacity(0.035), in: Capsule())
+                                .background(activeRun?.model == run.model ? Color.accentColor.opacity(0.1) : Color.primary.opacity(0.035), in: Capsule())
                         }.buttonStyle(.plain)
                     }
                 }
-                ForEach(task.runs) { run in
+                if let run = activeRun {
                     ForEach(run.sources.filter { $0.state == .failed || $0.state == .partial }) { source in
                         HStack(alignment: .top) {
                             Text("\(run.model.name) · \(source.source.name)：\(source.error ?? "转写未完成")").font(.system(size: 11)).foregroundStyle(.orange).textSelection(.enabled)
@@ -100,6 +105,12 @@ struct TranscriptSection: View {
         }
         .onAppear { selected = transcription.inventory?.settings.models ?? [.qwen] }
         .onChange(of: transcription.inventory?.settings.models) { _, models in if task == nil, let models { selected = models } }
+        .onChange(of: task?.id) { _, _ in reading = nil; expanded = [] }
+    }
+
+    nonisolated static func activeRun(in task: TranscriptionTask, reading: TranscriptModel?) -> TranscriptRun? {
+        if let reading, let match = task.runs.first(where: { $0.model == reading }) { return match }
+        return task.runs.first(where: { $0.model == task.primaryModel }) ?? task.runs.first
     }
 
     nonisolated static func statusText(for state: String) -> String {

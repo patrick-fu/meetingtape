@@ -25,8 +25,13 @@ enum TranscriptionAudio {
                                              nativeSessionID: nativeSessionID(for: path, channelCount: format.channelCount))
     }
 
+    // Peak <= 3 / 32768 (~ -80.8 dBFS) covers digital zero and AAC silence floors
+    // without touching quiet room tone or low-volume speech.
+    static let digitalSilencePeakThreshold: Int16 = 3
+
+    @discardableResult
     static func prepare(_ source: URL, destination: URL, start: Double, duration: Double,
-                        source transcriptionSource: TranscriptSource = .merged) throws {
+                        source transcriptionSource: TranscriptSource = .merged) throws -> Bool {
         let file = try AVAudioFile(forReading: source)
         let format = file.processingFormat
         if transcriptionSource.channel != nil, format.channelCount != 2 {
@@ -38,6 +43,7 @@ enum TranscriptionAudio {
         let output = try AVAudioFile(forWriting: destination, settings: target.settings, commonFormat: .pcmFormatInt16, interleaved: true)
         file.framePosition = AVAudioFramePosition(start * format.sampleRate)
         var remaining = min(file.length - file.framePosition, AVAudioFramePosition(duration * format.sampleRate))
+        var hasSignal = false
         while remaining > 0 {
             let count = AVAudioFrameCount(min(remaining, 48000))
             guard let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count),
@@ -61,10 +67,19 @@ enum TranscriptionAudio {
                 var error: NSError?
                 let status = converter.convert(to: buffer, error: &error) { _, status in feed.next(status) }
                 if let error { throw error }
-                if buffer.frameLength > 0 { try output.write(from: buffer) }
+                if buffer.frameLength > 0 {
+                    if !hasSignal, let samples = buffer.int16ChannelData?[0] {
+                        let threshold = Int32(digitalSilencePeakThreshold)
+                        for index in 0..<Int(buffer.frameLength) {
+                            if abs(Int32(samples[index])) > threshold { hasSignal = true; break }
+                        }
+                    }
+                    try output.write(from: buffer)
+                }
                 if status != .haveData { break }
             }
         }
+        return hasSignal
     }
 
     private static func nativeSessionID(for path: URL, channelCount: UInt32) -> String? {

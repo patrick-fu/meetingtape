@@ -202,7 +202,19 @@ public enum TranscriptionManager {
                     let start = Double(chunk) * 30, length = min(30, task.duration - start)
                     let audio = directory.appendingPathComponent("local-\(prefix)-\(chunk).wav")
                     defer { try? FileManager.default.removeItem(at: audio) }
-                    try TranscriptionAudio.prepare(URL(fileURLWithPath: task.inputPath), destination: audio, start: start, duration: length, source: source.source)
+                    let hasSignal = try TranscriptionAudio.prepare(URL(fileURLWithPath: task.inputPath), destination: audio, start: start, duration: length, source: source.source)
+                    if !hasSignal {
+                        skipped.remove(chunk)
+                        let scanned = max(progress.completedChunks, chunk + 1)
+                        let sortedSkipped = skipped.sorted()
+                        progress = LocalProgress(result: result, completedChunks: scanned, skippedChunks: sortedSkipped)
+                        try store.write(progress, to: resultURL)
+                        source.completedChunks = max(0, scanned - sortedSkipped.count)
+                        source.attempts[attempt].completedAudioSeconds = completedAudioSeconds(scanned: scanned, skipped: skipped, duration: task.duration)
+                        source.error = sortedSkipped.isEmpty ? nil : skippedSummary(family: family, skipped: sortedSkipped, completed: source.completedChunks, totalChunks: chunks, duration: task.duration, finished: false)
+                        try save(source)
+                        return true
+                    }
                     let raw = directory.appendingPathComponent("\(prefix)-\(chunk)-\(UUID().uuidString.lowercased()).raw.json")
                     let runnerPath = try runner?.path ?? TranscriptionResources.directory().appendingPathComponent("local_runner.py").path
                     let output = try TranscriptionProcess.run(URL(fileURLWithPath: installation.python), [runnerPath,

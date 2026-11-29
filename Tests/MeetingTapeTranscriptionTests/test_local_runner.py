@@ -109,6 +109,33 @@ class MossRunnerTests(unittest.TestCase):
         self.assertEqual(empty['text'], '')
         self.assertNotIn('error', empty)
 
+    def test_unparsed_moss_structural_tags_are_stripped(self):
+        for raw in (
+            '[0.00][S01][0.03]',
+            '[2.12][S01][2.62][3.12][S01][3.62][101.',
+            '[2.12][S01][2.62][101. \n',
+            '[0.00][S01][101.[0.05]',
+            '[0.12][S01][0.34][S02',
+            '[0.00][S01][0.22][',
+        ):
+            result = self.transcribe(lambda *_args, _r=raw, **_kwargs: SimpleNamespace(
+                text=_r, generation_tokens=40), [])
+            self.assertEqual(result['text'], '')
+            self.assertEqual(result['segments'], [])
+            self.assertNotIn('error', result)
+
+        unclosed = self.transcribe(lambda *_args, **_kwargs: SimpleNamespace(
+            text='[27.82][S01] Um, okay, uh, you mentioned.', generation_tokens=20), [])
+        self.assertEqual(unclosed['text'], 'Um, okay, uh, you mentioned.')
+
+        multiline = self.transcribe(lambda *_args, **_kwargs: SimpleNamespace(
+            text='[0.00][S01]Hello[1.00]\n[1.00][S02]World[2.00]', generation_tokens=20), [])
+        self.assertEqual(multiline['text'], 'Hello\nWorld')
+
+        plain = self.transcribe(lambda *_args, **_kwargs: SimpleNamespace(
+            text='We checked [100] items.', generation_tokens=10), [])
+        self.assertEqual(plain['text'], 'We checked [100] items.')
+
 
 if __name__ == '__main__':
     unittest.main()
