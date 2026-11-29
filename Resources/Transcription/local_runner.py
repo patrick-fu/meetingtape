@@ -116,15 +116,45 @@ def normalize_segments(segments, duration: float) -> list[dict]:
     return sorted(normalized, key=lambda item: (item["start"], item["end"]))
 
 
-_MOSS_TAG_RE = re.compile(r"\[(?:\d+\.\d+|S\d+)\]")
-_MOSS_TRAILING_TAG_RE = re.compile(r"\[(?:\d+(?:\.\d*)?|S\d*)?\s*$")
+_MOSS_TS_TAG = r"\[(?:\d+(?:\.\d*)?|\.\d+)\]"
+_MOSS_SPEAKER_TAG = r"\[S\d+\]"
+_MOSS_TAG_TOKEN = rf"(?:{_MOSS_TS_TAG}|{_MOSS_SPEAKER_TAG})"
+_MOSS_TRUNCATED_TAG = r"\[(?:\d+(?:\.\d*)?|\.\d+|S\d*)?"
+_MOSS_HEADER_RE = re.compile(rf"{_MOSS_TS_TAG}\s*{_MOSS_SPEAKER_TAG}")
+_MOSS_BOUNDARY_RE = re.compile(rf"(?:{_MOSS_TS_TAG}\s*)?{_MOSS_TS_TAG}\s*{_MOSS_SPEAKER_TAG}(?:{_MOSS_TAG_TOKEN})*")
+_MOSS_TRAILING_TS_RE = re.compile(rf"(?:{_MOSS_TS_TAG}\s*)+$")
+_MOSS_TRAILING_TRUNCATED_RE = re.compile(rf"{_MOSS_TRUNCATED_TAG}\s*$")
+_MOSS_TAG_ONLY_RE = re.compile(
+    rf"^(?:\s*(?:{_MOSS_TAG_TOKEN}|{_MOSS_TRUNCATED_TAG}(?=\s*(?:\[|$))))+\s*$"
+)
+
+
+def is_moss_tag_only(value: str) -> bool:
+    text = (value or "").strip()
+    return bool(text) and bool(_MOSS_TAG_ONLY_RE.match(text))
 
 
 def strip_moss_tags(value: str) -> str:
-    cleaned = _MOSS_TAG_RE.sub(" ", value or "")
-    cleaned = _MOSS_TRAILING_TAG_RE.sub("", cleaned)
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
-    return "\n".join(line for line in lines if line)
+    raw = value or ""
+    if not raw.strip():
+        return ""
+    if not _MOSS_HEADER_RE.search(raw):
+        return raw.strip()
+    if _MOSS_TAG_ONLY_RE.match(raw):
+        return ""
+    lines = []
+    for line in raw.splitlines():
+        if not line.strip() or _MOSS_TAG_ONLY_RE.match(line):
+            continue
+        has_header = bool(_MOSS_HEADER_RE.search(line))
+        cleaned = _MOSS_BOUNDARY_RE.sub(" ", line)
+        if has_header:
+            cleaned = _MOSS_TRAILING_TS_RE.sub("", cleaned)
+        cleaned = _MOSS_TRAILING_TRUNCATED_RE.sub("", cleaned)
+        cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
+        if cleaned:
+            lines.append(cleaned)
+    return "\n".join(lines)
 
 
 def transcribe(family: str, model_path: Path, samples, duration: float) -> dict:
@@ -161,7 +191,7 @@ def transcribe(family: str, model_path: Path, samples, duration: float) -> dict:
             return {"error": "MOSS 生成达到上限，可能存在异常重复；此音频块未记为完成，请回听或改用其他模型。",
                     "errorCode": "decoder_exhausted",
                     "raw": json_value(result)}
-        parsed = parse_transcript(result.text)
+        parsed = [item for item in parse_transcript(result.text) if not is_moss_tag_only(item.text)]
         segments = normalize_segments(parsed, duration)
         text = "\n".join(item.text for item in parsed) if parsed else strip_moss_tags(result.text)
         if len(segments) != len(parsed):

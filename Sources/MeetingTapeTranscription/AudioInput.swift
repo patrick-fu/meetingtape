@@ -41,8 +41,11 @@ enum TranscriptionAudio {
               let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
               let converter = AVAudioConverter(from: mono, to: target) else { throw TranscriptionFailure("无法转换转写音频。") }
         let output = try AVAudioFile(forWriting: destination, settings: target.settings, commonFormat: .pcmFormatInt16, interleaved: true)
-        file.framePosition = AVAudioFramePosition(start * format.sampleRate)
-        var remaining = min(file.length - file.framePosition, AVAudioFramePosition(duration * format.sampleRate))
+        let startFrame = max(0, min(file.length, AVAudioFramePosition(llround(start * format.sampleRate))))
+        let endFrame = max(startFrame, min(file.length, AVAudioFramePosition(llround((start + duration) * format.sampleRate))))
+        file.framePosition = startFrame
+        var remaining = endFrame - startFrame
+        var writtenFrames: AVAudioFramePosition = 0
         var hasSignal = false
         while remaining > 0 {
             let count = AVAudioFrameCount(min(remaining, 48000))
@@ -68,6 +71,7 @@ enum TranscriptionAudio {
                 let status = converter.convert(to: buffer, error: &error) { _, status in feed.next(status) }
                 if let error { throw error }
                 if buffer.frameLength > 0 {
+                    writtenFrames += AVAudioFramePosition(buffer.frameLength)
                     if !hasSignal, let samples = buffer.int16ChannelData?[0] {
                         let threshold = Int32(digitalSilencePeakThreshold)
                         for index in 0..<Int(buffer.frameLength) {
@@ -78,6 +82,9 @@ enum TranscriptionAudio {
                 }
                 if status != .haveData { break }
             }
+        }
+        guard writtenFrames > 0 else {
+            throw TranscriptionFailure("音频块未输出有效采样，无法转写。")
         }
         return hasSignal
     }
