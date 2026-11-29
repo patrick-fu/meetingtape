@@ -103,12 +103,15 @@ def normalize_segments(segments, duration: float) -> list[dict]:
         start, end = item.get("start"), item.get("end")
         if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
             continue
-        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start or end > duration + 0.1:
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end > duration + 0.1:
+            continue
+        end = min(float(end), duration)
+        if end <= start:
             continue
         text = str(item.get("text") or "").strip()
         if not text:
             continue
-        result = {"start": float(start), "end": min(float(end), duration), "text": text}
+        result = {"start": float(start), "end": end, "text": text}
         speaker = item.get("speaker") or item.get("speaker_id")
         if isinstance(speaker, str) and speaker.strip():
             result["speaker"] = speaker.strip()
@@ -121,8 +124,7 @@ _MOSS_SPEAKER_TAG = r"\[S\d+\]"
 _MOSS_TAG_TOKEN = rf"(?:{_MOSS_TS_TAG}|{_MOSS_SPEAKER_TAG})"
 _MOSS_TRUNCATED_TAG = r"\[(?:\d+(?:\.\d*)?|\.\d+|S\d*)?"
 _MOSS_HEADER_RE = re.compile(rf"{_MOSS_TS_TAG}\s*{_MOSS_SPEAKER_TAG}")
-_MOSS_BOUNDARY_RE = re.compile(rf"(?:{_MOSS_TS_TAG}\s*)?{_MOSS_TS_TAG}\s*{_MOSS_SPEAKER_TAG}(?:{_MOSS_TAG_TOKEN})*")
-_MOSS_TRAILING_TS_RE = re.compile(rf"(?:{_MOSS_TS_TAG}\s*)+$")
+_MOSS_TRAILING_TS_RE = re.compile(rf"{_MOSS_TS_TAG}(?:\s*{_MOSS_TAG_TOKEN})*\s*$")
 _MOSS_TRAILING_TRUNCATED_RE = re.compile(rf"{_MOSS_TRUNCATED_TAG}\s*$")
 _MOSS_TAG_ONLY_RE = re.compile(
     rf"^(?:\s*(?:{_MOSS_TAG_TOKEN}|{_MOSS_TRUNCATED_TAG}(?=\s*(?:\[|$))))+\s*$"
@@ -135,25 +137,22 @@ def is_moss_tag_only(value: str) -> bool:
 
 
 def strip_moss_tags(value: str) -> str:
-    raw = value or ""
-    if not raw.strip():
-        return ""
-    if not _MOSS_HEADER_RE.search(raw):
-        return raw.strip()
-    if _MOSS_TAG_ONLY_RE.match(raw):
-        return ""
-    lines = []
-    for line in raw.splitlines():
-        if not line.strip() or _MOSS_TAG_ONLY_RE.match(line):
+    raw = (value or "").strip()
+    parts = _MOSS_HEADER_RE.split(raw)
+    if len(parts) == 1:
+        if is_moss_tag_only(raw) and not re.fullmatch(_MOSS_TAG_TOKEN, raw):
+            return ""
+        return raw
+
+    prefix, *bodies = parts
+    lines = [prefix.strip()] if prefix.strip() and not is_moss_tag_only(prefix) else []
+    for body in bodies:
+        if is_moss_tag_only(body):
             continue
-        has_header = bool(_MOSS_HEADER_RE.search(line))
-        cleaned = _MOSS_BOUNDARY_RE.sub(" ", line)
-        if has_header:
-            cleaned = _MOSS_TRAILING_TS_RE.sub("", cleaned)
-        cleaned = _MOSS_TRAILING_TRUNCATED_RE.sub("", cleaned)
-        cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
-        if cleaned:
-            lines.append(cleaned)
+        body = _MOSS_TRAILING_TRUNCATED_RE.sub("", body)
+        body = _MOSS_TRAILING_TS_RE.sub("", body).strip()
+        if body:
+            lines.append(body)
     return "\n".join(lines)
 
 
@@ -193,8 +192,10 @@ def transcribe(family: str, model_path: Path, samples, duration: float) -> dict:
                     "raw": json_value(result)}
         parsed = [item for item in parse_transcript(result.text) if not is_moss_tag_only(item.text)]
         segments = normalize_segments(parsed, duration)
-        text = "\n".join(item.text for item in parsed) if parsed else strip_moss_tags(result.text)
-        if len(segments) != len(parsed):
+        text = strip_moss_tags(result.text)
+        # The parser emits closed segments only. Publish chunk text if they
+        # do not account for all speech, including an unfinished last speaker.
+        if len(segments) != len(parsed) or "\n".join(item.text for item in parsed) != text:
             segments = []
         precision = "segment" if segments else "chunk"
     return {"text": text, "segments": segments, "timestampPrecision": precision, "raw": json_value(result)}
