@@ -6,6 +6,26 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>MeetingTape</title>
         <item>
+            <title>0.4.2</title>
+            <pubDate>Mon, 30 Nov 2026 00:17:02 +0800</pubDate>
+            <link>https://patrick-fu.github.io/meetingtape/</link>
+            <sparkle:version>11</sparkle:version>
+            <sparkle:shortVersionString>0.4.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## v0.4.2 — 2026-11-30
+
+- Short-circuit pure digital-silence chunks (peak <= -80.8 dBFS) before invoking local transcription models, while preserving valid sub-sample tail slices on 48/44.1 kHz recordings and rejecting unexpected zero-frame audio output.\
+  本地转写前跳过纯数字静音块（峰值 <= -80.8 dBFS），避免静音触发 MOSS 幻觉循环与误报部分完成；同时正确处理 48/44.1 kHz 短尾块并拒绝异常零帧输出。
+- Strip leaked MOSS structural tags and discard tag-only parsed segments while preserving literal bracketed text, recovering unfinished trailing speech at chunk precision, and validating clipped segment ranges.\
+  清理 MOSS 泄漏的结构标签并过滤仅含标签的解析段，同时保留正文中的字面方括号内容、在块级精度下恢复未闭合尾句，并校验裁剪后的时间段范围。
+- Scope failed and partial model alerts in the transcript view to the currently selected model tab, keeping an orange warning badge on unselected tabs and resetting view state when switching tasks.\
+  转写详情页的失败与部分完成告警仅展示当前选中模型，未选中模型保留橙色提示角标，切换任务时自动重置阅读与展开状态。
+
+]]></description>
+            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.2/MeetingTape-0.4.2-arm64.dmg" length="8358194" type="application/octet-stream" sparkle:edSignature="TyLO8f/TFDx8ezTr9cWJ+6qyE+er3npKTnhOsQwkh2+y5sGoTo7OIaIr9rxt5v3eyiKdpj1HNkZtwA6kKYzDDA=="/>
+        </item>
+        <item>
             <title>0.4.1</title>
             <pubDate>Thu, 26 Nov 2026 19:31:52 +0800</pubDate>
             <link>https://patrick-fu.github.io/meetingtape/</link>
@@ -53,34 +73,9 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ]]></description>
             <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.0/MeetingTape-0.4.0-arm64.dmg" length="8144938" type="application/octet-stream" sparkle:edSignature="C2gVgKmBuE8ocnRRwI9/yv9ENu5HxHQaoyVsWjrQLRQXrsFB7nj2TuF/agUccQZGfrATZCm3mTmA3NzzIaO6CQ=="/>
         </item>
-        <item>
-            <title>0.3.0</title>
-            <pubDate>Fri, 06 Nov 2026 02:27:35 +0800</pubDate>
-            <link>https://patrick-fu.github.io/meetingtape/</link>
-            <sparkle:version>8</sparkle:version>
-            <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[## v0.3.0 — 2026-11-06
-
-- Start with a guided sample, recording permissions, and model setup. Skip setup when ready, or reopen it from General settings.\
-  首次使用可分步体验示例、了解录音权限并配置模型；可稍后设置，也可从通用设置重新进入。
-- Keep pending model and recording preferences in sync between onboarding and Settings.\
-  首次引导与设置窗共享未保存的模型和录音偏好，切换入口继续编辑。
-- Read earlier captions without new content pulling you to the bottom. A new-caption hint takes you back to the latest text and resumes following.\
-  回看历史字幕时保留阅读位置；出现新内容时轻提示，点击回到最新并恢复跟随。
-- Remember the caption window position for each display and keep restored windows within the visible screen area.\
-  按显示器记忆字幕窗位置，重开恢复时保持窗口处于屏幕可见区域。
-
-Local builds, automated checks, and native UI verification are documented in the [first-use](docs/verification/first-use.md) and [caption-window](docs/verification/caption-window.md) records, including remaining hardware checks.\
-本地构建、自动化检查和原生界面验收见[首次使用](docs/verification/first-use.md)与[字幕窗](docs/verification/caption-window.md)记录，包含待补的实机检查。
-
-]]></description>
-            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.3.0/MeetingTape-0.3.0-arm64.dmg" length="6706874" type="application/octet-stream" sparkle:edSignature="aDguxl/3y6DURNL/Q1yZPHtzu2c34gEcytVS8x2oubxKUp4LnejLRI7ll6kmEopknOioYhhJerMhTyt7deoGDQ=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: /R1wVAE1mMMLtfdC7+tA2EE+XlxgiL/217uakaq26Rg8W/BKGf/6y5fctM/B1Chh85UT5pB8VYGNjIgBnAn2DQ==
-length: 7063
+edSignature: LpRw/X2Wsl/RhlfjsUq97ZnRRAlEf2yD0p9SP1LFEICf/DblqcbXyEGTswaOyZ3a0NNS+fNL9sEyH+8IZ7hmDg==
+length: 6947
 -->
