@@ -1,5 +1,14 @@
 # Change Log
 
+## v0.4.2 — 2026-11-30
+
+- Short-circuit pure digital-silence chunks (peak <= -80.8 dBFS) before invoking local transcription models, while preserving valid sub-sample tail slices on 48/44.1 kHz recordings and rejecting unexpected zero-frame audio output.\
+  本地转写前跳过纯数字静音块（峰值 <= -80.8 dBFS），避免静音触发 MOSS 幻觉循环与误报部分完成；同时正确处理 48/44.1 kHz 短尾块并拒绝异常零帧输出。
+- Strip leaked MOSS structural tags and discard tag-only parsed segments while preserving literal bracketed text, recovering unfinished trailing speech at chunk precision, and validating clipped segment ranges.\
+  清理 MOSS 泄漏的结构标签并过滤仅含标签的解析段，同时保留正文中的字面方括号内容、在块级精度下恢复未闭合尾句，并校验裁剪后的时间段范围。
+- Scope failed and partial model alerts in the transcript view to the currently selected model tab, keeping an orange warning badge on unselected tabs and resetting view state when switching tasks.\
+  转写详情页的失败与部分完成告警仅展示当前选中模型，未选中模型保留橙色提示角标，切换任务时自动重置阅读与展开状态。
+
 ## v0.4.1 — 2026-11-26
 
 - Skip individual local audio chunks that exhaust the Qwen or MOSS decoder budget so remaining audio still completes as a partial transcript, with skipped intervals reported in status and Markdown export and targeted on retry.\
