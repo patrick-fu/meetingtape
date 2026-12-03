@@ -6,6 +6,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>MeetingTape</title>
         <item>
+            <title>0.4.3</title>
+            <pubDate>Thu, 03 Dec 2026 17:22:06 +0800</pubDate>
+            <link>https://patrick-fu.github.io/meetingtape/</link>
+            <sparkle:version>12</sparkle:version>
+            <sparkle:shortVersionString>0.4.3</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## v0.4.3 — 2026-12-03
+
+- Reconnect a disconnected or stalled system audio or microphone source independently, keeping the other source recording and preserving audio already captured.\
+  系统音频或麦克风断开或停止送入音频时，单独重连受影响的音源，另一音源继续录制，已采集音频保留。
+- Show progress while saving recoverable audio and open the saved recording in the library.\
+  保存可恢复的录音时显示进度，保存完成后在资料库中打开该录音。
+
+]]></description>
+            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.3/MeetingTape-0.4.3-arm64.dmg" length="8380735" type="application/octet-stream" sparkle:edSignature="Rb3t1+zlMK9FFTzDTA8n1HT7a6MS9JorR3YBDdbYqII5GCLQ0/73DIIV+TTY5xWZR7cMsYgsRPwAlFUFuu73Dw=="/>
+        </item>
+        <item>
             <title>0.4.2</title>
             <pubDate>Mon, 30 Nov 2026 00:17:02 +0800</pubDate>
             <link>https://patrick-fu.github.io/meetingtape/</link>
@@ -43,39 +61,9 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ]]></description>
             <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.1/MeetingTape-0.4.1-arm64.dmg" length="8352239" type="application/octet-stream" sparkle:edSignature="gjbNzOKtWOrPhoANvyD4jo/bkBDPImJIOFLzcpuhr0p294aEZ2mgH2ukrU4ytrBtb0v65lpiD4DMZqQGMNS7BA=="/>
         </item>
-        <item>
-            <title>0.4.0</title>
-            <pubDate>Thu, 12 Nov 2026 14:17:49 +0800</pubDate>
-            <link>https://patrick-fu.github.io/meetingtape/</link>
-            <sparkle:version>9</sparkle:version>
-            <sparkle:shortVersionString>0.4.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[## v0.4.0 — 2026-11-12
-
-- Add SenseVoice on-device live captions, with installation and repair from Settings or CLI.\
-  新增 SenseVoice 本地实时字幕，可从设置或 CLI 安装、验证与修复模型。
-- Keep translation work across caption reconnects and setting changes; complete missing translations after restart as a separate version.\
-  字幕重连或切换设置时保留翻译任务，重启后可补齐缺失译文并保存为独立版本。
-- Generate editable meeting notes with version history and citations back to the transcript and audio, using local or BYOK text models.\
-  支持用本地或自备 Key 的文字模型生成可编辑会议纪要，保留版本历史，引用可定位到原文与录音。
-- Confirm names, terms, aliases, and translations for one recording or the whole library.\
-  支持确认人名、术语、别名与译名，可应用于单份录音或整个资料库。
-- Show per-source recognition and translation timing, request states, and local runner CPU and memory in the App, CLI, and Markdown export.\
-  App、CLI 与 Markdown 导出统一展示分音源识别及翻译耗时、请求状态，以及本地识别进程的 CPU 与内存开销。
-- Keep long captions on the latest words in the compact window, preserve full history, and convert Chinese captions to the selected script.\
-  小窗长字幕跟随最新文字，保留完整历史，并按所选简繁体显示中文字幕。
-- Finish local-caption connections after stopping so exports and normal App shutdown can complete.\
-  修复停止录音后本地字幕连接无法收尾、进而阻塞导出或正常退出的问题。
-- Report an error when local MOSS decoding exhausts its generation budget instead of publishing repeated text as a successful transcript.\
-  本地 MOSS 解码耗尽生成额度时明确报错，不再将重复文本作为成功转写结果。
-
-]]></description>
-            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.0/MeetingTape-0.4.0-arm64.dmg" length="8144938" type="application/octet-stream" sparkle:edSignature="C2gVgKmBuE8ocnRRwI9/yv9ENu5HxHQaoyVsWjrQLRQXrsFB7nj2TuF/agUccQZGfrATZCm3mTmA3NzzIaO6CQ=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: LpRw/X2Wsl/RhlfjsUq97ZnRRAlEf2yD0p9SP1LFEICf/DblqcbXyEGTswaOyZ3a0NNS+fNL9sEyH+8IZ7hmDg==
-length: 6947
+edSignature: BXZGlYEPVLDBCnBd+0vtmxsL8Yp2n6cGYxCrvgOO23bM1Sm4FdUqtNFe/hCVX88q/41H+ffkPH7E59LKn5K0Cw==
+length: 5571
 -->
