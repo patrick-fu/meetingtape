@@ -20,12 +20,12 @@
     CFTypeRef retirementAnchor;
     AVAudioEngine *engine;
     id configurationObserver;
+    AudioObjectPropertyListenerBlock inputDeviceListener;
     AudioDeviceID inputDevice;
     BOOL tapInstalled;
     BOOL deviceStarted;
     BOOL stopScheduled;
-    dispatch_group_t teardown;
-    _Atomic(int) teardownStatus;
+    OSStatus teardownStatus;
     _Atomic(uint32_t) callbacks;
     uint64_t startedAt;
     double secondsPerTick;
@@ -33,7 +33,7 @@
 }
 - (BOOL)startSystem:(uint64_t)generation error:(NSString **)error;
 - (BOOL)startMicrophone:(uint64_t)generation error:(NSString **)error;
-- (void)retire;
+- (OSStatus)retire;
 @end
 
 static NSString *MTStatus(NSString *operation, OSStatus status) {
@@ -46,14 +46,17 @@ static void MTWriteError(char *destination, size_t capacity, NSString *message) 
     }
 }
 
-static AudioDeviceID MTDefaultInput(void) {
-    AudioDeviceID device = kAudioObjectUnknown;
-    UInt32 size = sizeof(device);
-    AudioObjectPropertyAddress address = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, &device) != noErr) {
-        return kAudioObjectUnknown;
-    }
-    return device;
+static const AudioObjectPropertyAddress MTDefaultInputAddress = {
+    kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+
+static dispatch_queue_t MTInputListenerQueue(void) {
+    return dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+}
+
+static OSStatus MTReadDefaultInput(AudioDeviceID *device) {
+    UInt32 size = sizeof(*device);
+    return AudioObjectGetPropertyData(kAudioObjectSystemObject, &MTDefaultInputAddress, 0, NULL, &size, device);
 }
 
 static OSStatus MTSystemCallback(AudioObjectID device, const AudioTimeStamp *now,
@@ -75,8 +78,6 @@ static OSStatus MTSystemCallback(AudioObjectID device, const AudioTimeStamp *now
 - (instancetype)init {
     self = [super init];
     if (self) {
-        teardown = dispatch_group_create();
-        atomic_init(&teardownStatus, noErr);
         atomic_init(&callbacks, 0);
         mach_timebase_info_data_t timebase;
         mach_timebase_info(&timebase);
@@ -157,8 +158,7 @@ static OSStatus MTSystemCallback(AudioObjectID device, const AudioTimeStamp *now
 }
 
 - (BOOL)startMicrophone:(uint64_t)generation error:(NSString **)error {
-    inputDevice = MTDefaultInput();
-    if (inputDevice == kAudioObjectUnknown) {
+    if (MTReadDefaultInput(&inputDevice) != noErr || inputDevice == kAudioObjectUnknown) {
         *error = @"No default microphone is available";
         return NO;
     }
@@ -171,13 +171,27 @@ static OSStatus MTSystemCallback(AudioObjectID device, const AudioTimeStamp *now
     }
     ringInitialized = YES;
     captureFormat = *format.streamDescription;
+    __weak MTNativeStream *weakStream = self;
+    AudioObjectPropertyListenerBlock listener = ^(UInt32 count, const AudioObjectPropertyAddress *addresses) {
+        MTNativeStream *stream = weakStream;
+        if (stream) atomic_store_explicit(&stream->ring.configurationChanged, true, memory_order_release);
+    };
+    OSStatus listenerStatus = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &MTDefaultInputAddress,
+                                                                 MTInputListenerQueue(), listener);
+    if (listenerStatus != noErr) {
+        *error = MTStatus(@"Observe default microphone changes", listenerStatus);
+        return NO;
+    }
+    inputDeviceListener = listener;
     MTNativeStream *stream = self;
     configurationObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification
                                                                           object:engine queue:nil usingBlock:^(NSNotification *notification) {
         atomic_store_explicit(&stream->ring.configurationChanged, true, memory_order_release);
     }];
     [input installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+        atomic_fetch_add_explicit(&stream->callbacks, 1, memory_order_acquire);
         MTRingPush(&stream->ring, buffer.audioBufferList, buffer.frameLength, when.hostTime, when.isHostTimeValid);
+        atomic_fetch_sub_explicit(&stream->callbacks, 1, memory_order_release);
     }];
     tapInstalled = YES;
     [engine prepare];
@@ -186,16 +200,22 @@ static OSStatus MTSystemCallback(AudioObjectID device, const AudioTimeStamp *now
         *error = startError.localizedDescription ?: @"Start default microphone failed";
         return NO;
     }
-    if (MTDefaultInput() != inputDevice) {
+    AudioDeviceID defaultInput = kAudioObjectUnknown;
+    if (MTReadDefaultInput(&defaultInput) != noErr || defaultInput != inputDevice) {
         *error = @"Default microphone changed while capture was starting";
         return NO;
     }
     return YES;
 }
 
-- (void)retire {
+- (OSStatus)retire {
     OSStatus result = noErr;
     @try {
+        if (inputDeviceListener) {
+            result = AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &MTDefaultInputAddress,
+                                                            MTInputListenerQueue(), inputDeviceListener);
+            inputDeviceListener = nil;
+        }
         if (configurationObserver) {
             [NSNotificationCenter.defaultCenter removeObserver:configurationObserver];
             configurationObserver = nil;
@@ -210,25 +230,22 @@ static OSStatus MTSystemCallback(AudioObjectID device, const AudioTimeStamp *now
         }
         if (ioProc) {
             if (deviceStarted) {
-                result = AudioDeviceStop(aggregate, ioProc);
+                OSStatus status = AudioDeviceStop(aggregate, ioProc);
+                if (result == noErr) result = status;
             }
             OSStatus destroyStatus = AudioDeviceDestroyIOProcID(aggregate, ioProc);
-            if (destroyStatus != noErr) {
-                atomic_store_explicit(&teardownStatus, destroyStatus, memory_order_release);
-                return;
-            }
+            if (destroyStatus != noErr) return destroyStatus;
             ioProc = NULL;
-            for (int attempt = 0; atomic_load_explicit(&callbacks, memory_order_acquire) != 0 && attempt < 100; ++attempt) {
-                usleep(1000);
-            }
-            if (atomic_load_explicit(&callbacks, memory_order_acquire) != 0) {
-                atomic_store_explicit(&teardownStatus, kAudioHardwareIllegalOperationError, memory_order_release);
-                return;
-            }
-            if (callbackAnchor) {
-                CFRelease(callbackAnchor);
-                callbackAnchor = NULL;
-            }
+        }
+        for (int attempt = 0; atomic_load_explicit(&callbacks, memory_order_acquire) != 0 && attempt < 100; ++attempt) {
+            usleep(1000);
+        }
+        if (atomic_load_explicit(&callbacks, memory_order_acquire) != 0) {
+            return kAudioHardwareIllegalOperationError;
+        }
+        if (callbackAnchor) {
+            CFRelease(callbackAnchor);
+            callbackAnchor = NULL;
         }
         if (aggregate) {
             OSStatus status = AudioHardwareDestroyAggregateDevice(aggregate);
@@ -243,7 +260,7 @@ static OSStatus MTSystemCallback(AudioObjectID device, const AudioTimeStamp *now
     } @catch (NSException *exception) {
         result = kAudioHardwareUnspecifiedError;
     }
-    atomic_store_explicit(&teardownStatus, result, memory_order_release);
+    return result;
 }
 
 - (void)dealloc {
@@ -317,7 +334,8 @@ bool MTStreamNeedsRefresh(MTStreamRef reference) {
         return true;
     }
     if (stream->source == MTCaptureMicrophone) {
-        return MTDefaultInput() != stream->inputDevice;
+        AudioDeviceID defaultInput = kAudioObjectUnknown;
+        return MTReadDefaultInput(&defaultInput) == noErr && defaultInput != stream->inputDevice;
     }
     UInt32 alive = 0;
     UInt32 aliveSize = sizeof(alive);
@@ -333,34 +351,23 @@ bool MTStreamNeedsRefresh(MTStreamRef reference) {
 }
 
 bool MTStreamStop(MTStreamRef reference, char *error, size_t errorCapacity) {
-    MTNativeStream *stream = (__bridge MTNativeStream *)reference;
-    MTStreamQuiesce(reference);
-    if (!stream->stopScheduled) {
-        stream->stopScheduled = YES;
-        // Failed teardown retains callback-owned state, and the Swift owner stops retrying.
-        stream->retirementAnchor = CFBridgingRetain(stream);
-        dispatch_group_enter(stream->teardown);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @autoreleasepool {
-                [stream retire];
-                if (atomic_load_explicit(&stream->teardownStatus, memory_order_acquire) == noErr) {
-                    CFRelease(stream->retirementAnchor);
-                    stream->retirementAnchor = NULL;
-                }
-                dispatch_group_leave(stream->teardown);
+    @autoreleasepool {
+        MTNativeStream *stream = (__bridge MTNativeStream *)reference;
+        MTStreamQuiesce(reference);
+        if (!stream->stopScheduled) {
+            stream->stopScheduled = YES;
+            stream->teardownStatus = [stream retire];
+            if (stream->teardownStatus != noErr) {
+                // Failed teardown can leave callback-owned state live.
+                stream->retirementAnchor = CFBridgingRetain(stream);
             }
-        });
+        }
+        if (stream->teardownStatus != noErr) {
+            MTWriteError(error, errorCapacity, MTStatus(@"Audio capture teardown", stream->teardownStatus));
+            return false;
+        }
+        return true;
     }
-    if (dispatch_group_wait(stream->teardown, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) != 0) {
-        MTWriteError(error, errorCapacity, @"Audio capture teardown exceeded 500 ms; callback context remains retained");
-        return false;
-    }
-    OSStatus status = atomic_load_explicit(&stream->teardownStatus, memory_order_acquire);
-    if (status != noErr) {
-        MTWriteError(error, errorCapacity, MTStatus(@"Audio capture teardown", status));
-        return false;
-    }
-    return true;
 }
 
 void MTStreamQuiesce(MTStreamRef reference) {

@@ -1,0 +1,326 @@
+import CaptureSupport
+import Darwin
+import Foundation
+import Testing
+@testable import MeetingTapeCore
+
+private final class TestStream: CaptureStream, @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [CapturedAudio] = []
+    private var switched = false
+    private var callbackError = MTCaptureNoError
+    private var configurationChanged = false
+    private let onStop: @Sendable (TestStream) -> String?
+    let began = DispatchSemaphore(value: 0)
+
+    init(onStop: @escaping @Sendable (TestStream) -> String? = { _ in nil }) {
+        self.onStop = onStop
+    }
+
+    func begin() { began.signal() }
+    func quiesce() {}
+    func status() -> MTStreamStatus {
+        lock.withLock {
+            MTStreamStatus(callbackError: callbackError, secondsSinceCallback: 0,
+                           receivedAudio: true, configurationChanged: configurationChanged)
+        }
+    }
+    func needsRefresh() -> Bool { lock.withLock { switched || configurationChanged } }
+    func stop() -> String? { onStop(self) }
+
+    func markSwitch(_ value: Bool) { lock.withLock { switched = value } }
+    func setError(_ error: MTCaptureCallbackError, configurationChanged: Bool = false) {
+        lock.withLock {
+            callbackError = error
+            self.configurationChanged = configurationChanged
+        }
+    }
+    func append(_ source: AudioSource, sample: Float, generation: UInt64 = 1,
+                hostTime: UInt64 = 1, count: Int = 1) {
+        lock.withLock {
+            chunks.append(CapturedAudio(source: source, hostTime: hostTime, sampleRate: 48_000,
+                                        channels: 1, generation: generation, samples: Array(repeating: sample, count: count)))
+        }
+    }
+    func drain() -> [CapturedAudio] {
+        lock.withLock {
+            let drained = chunks
+            chunks.removeAll()
+            return drained
+        }
+    }
+}
+
+private final class CaptureGate: Sendable {
+    private let entered = DispatchSemaphore(value: 0)
+    private let release = DispatchSemaphore(value: 0)
+
+    func block(for limit: DispatchTimeInterval = .seconds(3)) {
+        entered.signal()
+        #expect(release.wait(timeout: .now() + limit) == .success)
+    }
+
+    func waitForEntry() throws {
+        try #require(entered.wait(timeout: .now() + .seconds(1)) == .success)
+    }
+
+    func waitForEntry() async throws {
+        try await waitForSession(for: .seconds(2)) { entered.wait(timeout: .now()) == .success }
+    }
+
+    func open() { release.signal() }
+}
+
+private func waitForCapture(_ condition: () -> Bool) throws {
+    let deadline = DispatchTime.now() + .seconds(1)
+    while !condition(), DispatchTime.now() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+    try #require(condition())
+}
+
+@Test func microphoneReconnectDoesNotHoldTheSystemSourceOrLoseOldFramesDuringStop() throws {
+    let retirement = CaptureGate()
+    let factory = CaptureGate()
+    let oldSystem = TestStream()
+    let newSystem = TestStream()
+    let oldMic = TestStream { stream in
+        retirement.block()
+        stream.append(.microphone, sample: 0.25)
+        return nil
+    }
+    let newMic = TestStream()
+    let capture = AudioCapture(stopWait: .milliseconds(100)) { source, generation in
+        if source == .system { return generation == 1 ? oldSystem : newSystem }
+        if generation == 1 { return oldMic }
+        factory.block()
+        return newMic
+    }
+    defer { retirement.open(); factory.open(); capture.stop() }
+
+    try capture.start()
+    oldMic.markSwitch(true)
+    capture.refreshIfNeeded()
+    try retirement.waitForEntry()
+
+    oldSystem.append(.system, sample: 0.5)
+    #expect(capture.drain().map(\.samples) == [[0.5]])
+    #expect(capture.health().systemAvailable)
+    #expect(!capture.health().microphoneAvailable)
+    oldSystem.markSwitch(true)
+    capture.refreshIfNeeded()
+    try #require(newSystem.began.wait(timeout: .now() + .seconds(1)) == .success)
+    newSystem.append(.system, sample: 0.75, generation: 2)
+
+    retirement.open()
+    try factory.waitForEntry()
+    let beforeStop = ProcessInfo.processInfo.systemUptime
+    capture.stop()
+    #expect(ProcessInfo.processInfo.systemUptime - beforeStop < 0.75)
+    let chunks = capture.drain()
+    #expect(chunks.map(\.samples) == [[0.75], [0.25]])
+    #expect(chunks.map(\.generation) == [2, 1])
+    #expect(capture.drain().isEmpty)
+    #expect(capture.health().fatalError == nil)
+    factory.open()
+    #expect(newMic.began.wait(timeout: .now() + .milliseconds(100)) == .timedOut)
+}
+
+@Test func wakingPreservesCleanupFailureFromACancelledFactory() throws {
+    let factory = CaptureGate()
+    let oldMic = TestStream()
+    let wakingSystem = TestStream()
+    let capture = AudioCapture(stopWait: .milliseconds(75)) { source, generation in
+        if source == .system { return generation == 1 ? TestStream() : wakingSystem }
+        if generation == 1 { return oldMic }
+        if generation == 2 {
+            factory.block()
+            throw CaptureOpenFailure(description: "failed to dispose the partially created input", cleanupFailed: true)
+        }
+        Issue.record("Microphone must not retry a failed cleanup")
+        return TestStream()
+    }
+    defer { factory.open(); capture.stop() }
+
+    try capture.start()
+    oldMic.markSwitch(true)
+    capture.refreshIfNeeded()
+    try factory.waitForEntry()
+    capture.stop()
+    try capture.beginRun()
+    try #require(wakingSystem.began.wait(timeout: .now() + .seconds(1)) == .success)
+    #expect(capture.health().systemAvailable)
+    factory.open()
+
+    try waitForCapture { capture.health().fatalError != nil }
+    #expect(capture.health().fatalError == "failed to dispose the partially created input")
+    capture.stop()
+    #expect(throws: CaptureOpenFailure.self) { try capture.beginRun() }
+}
+
+@Test func cancelledSuccessfulFactoryRetiresWithoutBeginningAndReportsTeardownError() throws {
+    let factory = CaptureGate()
+    let oldMic = TestStream()
+    let cancelled = TestStream { _ in "could not close unused replacement" }
+    let capture = AudioCapture(stopWait: .milliseconds(75)) { source, generation in
+        if source == .system { return TestStream() }
+        if generation == 1 { return oldMic }
+        factory.block()
+        return cancelled
+    }
+    defer { factory.open(); capture.stop() }
+
+    try capture.start()
+    oldMic.markSwitch(true)
+    capture.refreshIfNeeded()
+    try factory.waitForEntry()
+    capture.stop()
+    factory.open()
+    try waitForCapture { capture.health().fatalError != nil }
+    #expect(capture.health().fatalError == "could not close unused replacement")
+    #expect(cancelled.began.wait(timeout: .now()) == .timedOut)
+}
+
+@Test(arguments: [MTCaptureInvalidTimestamp, MTCaptureInvalidLayout])
+func confirmedDefaultInputChangeMakesInvalidCallbackRetryable(error: MTCaptureCallbackError) throws {
+    let oldMic = TestStream { stream in
+        stream.markSwitch(false)
+        stream.append(.microphone, sample: 0.125)
+        return nil
+    }
+    let newMic = TestStream()
+    let capture = AudioCapture { source, generation in
+        source == .system ? TestStream() : (generation == 1 ? oldMic : newMic)
+    }
+    try capture.start()
+    oldMic.markSwitch(true)
+    oldMic.setError(error) // HAL changed before the engine delivered a notification.
+    #expect(capture.health().fatalError == nil)
+    try #require(newMic.began.wait(timeout: .now() + .seconds(1)) == .success)
+    #expect(capture.health().microphoneAvailable)
+    #expect(capture.health().fatalError == nil)
+    #expect(capture.drain().map(\.samples) == [[0.125]])
+}
+
+@Test(arguments: [MTCaptureInvalidTimestamp, MTCaptureInvalidLayout])
+func invalidMicrophoneCallbackWithoutEvidenceOfASwitchIsFatal(error: MTCaptureCallbackError) throws {
+    let mic = TestStream()
+    let capture = AudioCapture { source, generation in
+        if source == .system { return TestStream() }
+        #expect(generation == 1)
+        return mic
+    }
+    try capture.start()
+    mic.setError(error)
+    try waitForCapture { capture.health().fatalError != nil }
+    #expect(capture.health().fatalError?.hasPrefix("microphone: ") == true)
+    #expect(!capture.health().microphoneAvailable)
+}
+
+@Test func teardownConfigurationChangeCannotMaskANormalStopCallbackError() throws {
+    let mic = TestStream { stream in
+        stream.append(.microphone, sample: 0.375)
+        stream.setError(MTCaptureInvalidLayout, configurationChanged: true)
+        return nil
+    }
+    let capture = AudioCapture { source, _ in source == .system ? TestStream() : mic }
+    try capture.start()
+    capture.stop()
+    #expect(capture.drain().map(\.samples) == [[0.375]])
+    #expect(capture.health().fatalError == "microphone: The audio callback supplied an unsupported layout")
+}
+
+@Test func oldStreamTeardownFailureAndTailRemainObservableWhenStopOverlapsReconnect() throws {
+    let retirement = CaptureGate()
+    let mic = TestStream { stream in
+        retirement.block()
+        stream.append(.microphone, sample: 0.625)
+        return "input retirement failed"
+    }
+    let capture = AudioCapture(stopWait: .milliseconds(75)) { source, generation in
+        #expect(generation == 1)
+        return source == .system ? TestStream() : mic
+    }
+    defer { retirement.open(); capture.stop() }
+
+    try capture.start()
+    mic.markSwitch(true)
+    capture.refreshIfNeeded()
+    try retirement.waitForEntry()
+    capture.stop()
+    #expect(capture.health().fatalError?.contains("did not finish before stop") == true)
+    retirement.open()
+    try waitForCapture { capture.health().fatalError == "input retirement failed" }
+    #expect(capture.drain().map(\.samples) == [[0.625]])
+}
+
+private func waitForSession(for duration: Duration, _ condition: () -> Bool) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + duration
+    while !condition() {
+        try #require(clock.now < deadline, "Recording state did not reach the expected condition")
+        try await Task.sleep(for: .milliseconds(10))
+    }
+}
+
+@Test func recordingKeepsCheckpointingThroughAReplacementThatOutlastsTheWatchdogBudget() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let factory = CaptureGate()
+    let system = TestStream()
+    let microphone = TestStream()
+    let capture = AudioCapture(stopWait: .milliseconds(100)) { source, generation in
+        if source == .system { return system }
+        if generation == 1 { return microphone }
+        factory.block(for: .seconds(8))
+        return TestStream()
+    }
+    let session = RecordingSession(capture: capture)
+    defer { factory.open(); _ = try? session.stop() }
+    _ = try session.start(RecordingConfiguration(outputDirectory: root.path))
+    microphone.markSwitch(true)
+    try await factory.waitForEntry()
+    let before = session.snapshot().committedSeconds
+    system.append(.system, sample: 0.25, hostTime: mach_absolute_time(), count: 480)
+
+    try await waitForSession(for: .seconds(6)) {
+        session.snapshot().committedSeconds >= before + 3.6
+    }
+    let interrupted = session.snapshot()
+    #expect(interrupted.state == .interrupted)
+    #expect(interrupted.systemAvailable)
+    #expect(!interrupted.microphoneAvailable)
+
+    let saved = try session.stop()
+    #expect(saved.state == .completed)
+    #expect(saved.committedSeconds >= interrupted.committedSeconds)
+    let output = try #require(saved.outputPath)
+    #expect(FileManager.default.isReadableFile(atPath: output))
+}
+
+@Test func recordingStopRetainsRecoveryWhenTheWatchdogExpiresDuringTeardown() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let retirement = CaptureGate()
+    let microphone = TestStream { _ in retirement.block(for: .seconds(8)); return nil }
+    let capture = AudioCapture(stopWait: .seconds(7)) { source, _ in source == .system ? TestStream() : microphone }
+    let session = RecordingSession(capture: capture)
+    let initial = try session.start(RecordingConfiguration(outputDirectory: root.path))
+    let stopping = Task.detached { Result { try session.stop() } }
+    do {
+        try await retirement.waitForEntry()
+        try await waitForSession(for: .seconds(5)) {
+            session.snapshot().failureReason?.contains("preservation exceeded") == true
+        }
+    } catch {
+        retirement.open()
+        _ = await stopping.value
+        throw error
+    }
+    retirement.open()
+    let finished = await stopping.value
+    #expect(throws: MeetingTapeError.self) { try finished.get() }
+    #expect(session.snapshot().state == .failed)
+    #expect(FileManager.default.fileExists(atPath: initial.recoveryPath))
+    #expect(session.snapshot().outputPath == nil)
+}

@@ -43,6 +43,7 @@ bool MTStreamRead(MTStreamRef stream, float *samples, uint32_t sampleCapacity, M
 MTStreamStatus MTStreamPoll(MTStreamRef stream);
 bool MTStreamNeedsRefresh(MTStreamRef stream);
 void MTStreamQuiesce(MTStreamRef stream);
+// May block in HAL. The lifecycle caller owns the wait deadline and drains the ring after retirement.
 bool MTStreamStop(MTStreamRef stream, char *error, size_t errorCapacity);
 void MTStreamDestroy(MTStreamRef stream);
 
