@@ -1,5 +1,12 @@
 # Change Log
 
+## v0.4.3 — 2026-12-03
+
+- Reconnect a disconnected or stalled system audio or microphone source independently, keeping the other source recording and preserving audio already captured.\
+  系统音频或麦克风断开或停止送入音频时，单独重连受影响的音源，另一音源继续录制，已采集音频保留。
+- Show progress while saving recoverable audio and open the saved recording in the library.\
+  保存可恢复的录音时显示进度，保存完成后在资料库中打开该录音。
+
 ## v0.4.2 — 2026-11-30
 
 - Short-circuit pure digital-silence chunks (peak <= -80.8 dBFS) before invoking local transcription models, while preserving valid sub-sample tail slices on 48/44.1 kHz recordings and rejecting unexpected zero-frame audio output.\
