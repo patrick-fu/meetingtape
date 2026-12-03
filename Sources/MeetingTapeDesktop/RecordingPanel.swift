@@ -205,6 +205,7 @@ private struct RecordingPanelView: View {
                     .disabled(captions.finalText.isEmpty).accessibilityLabel("复制已定稿字幕")
                 pinButton(size: 24)
                 resizeButton(expanded: false, size: 24)
+                    .disabled(model.snapshot?.state == .failed && model.operation != nil)
             }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
             if model.snapshot?.state == .failed {
                 failure
@@ -295,8 +296,14 @@ private struct RecordingPanelView: View {
             if model.recoveryHasTimeline == false {
                 Text("没有已提交的录音可恢复。").font(.system(size: 11)).foregroundStyle(.secondary)
             }
+            if let operation = model.operation {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text(operation)
+                }.font(.system(size: 11))
+            }
             HStack {
-                if model.canRecover { Button("恢复录音") { model.recover() } }
+                if model.canRecover { Button("保存已录音频") { Task { await model.recover() } } }
                 Button("查看恢复材料") { model.revealRecovery() }
             }.font(.system(size: 11)).disabled(stopping)
             Button("保留材料，继续使用") { model.keepFailedMaterials() }.font(.system(size: 11)).buttonStyle(.plain).foregroundStyle(.secondary).disabled(stopping)

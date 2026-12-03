@@ -43,8 +43,8 @@ struct Waveform: Sendable {
 actor LibraryFiles {
     let directory: URL
 
-    init() {
-        directory = ProcessInfo.processInfo.environment["MEETINGTAPE_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
+    init(directory: URL? = nil) {
+        self.directory = directory ?? ProcessInfo.processInfo.environment["MEETINGTAPE_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape")
     }
 

@@ -87,7 +87,7 @@ public final class RecordingSession: @unchecked Sendable {
     private var preservationWatch = PreservationWatch.stopped
     private var report: SessionSnapshot?
     private var clock = SessionClock()
-    private var capture = AudioCapture()
+    private let capture: AudioCapture
     private var timeline = CaptureTimeline()
     private var speech = SpeechGate()
     // Process Tap reference can trail its acoustic echo; borrow 40 ms from the existing render buffer.
@@ -105,7 +105,11 @@ public final class RecordingSession: @unchecked Sendable {
     private var sleepingSince: Double?
     private var assertion: IOPMAssertionID = 0
 
-    public init() {}
+    public convenience init() { self.init(capture: AudioCapture()) }
+
+    init(capture: AudioCapture) {
+        self.capture = capture
+    }
 
     public func start(_ configuration: RecordingConfiguration) throws -> SessionSnapshot {
         try queue.sync {
@@ -204,13 +208,15 @@ public final class RecordingSession: @unchecked Sendable {
             if let failed { throw MeetingTapeError.failure(failed) }
             let now = clock.elapsed
             if now - lastRefresh >= 0.5 {
-                do { try capture.refreshIfNeeded() }
-                catch { report?.failureReason = "capture retry: \(error)" }
+                capture.refreshIfNeeded()
                 lastRefresh = now
             }
             try ingest()
             let health = capture.health()
-            if let fatal = health.fatalError { throw MeetingTapeError.failure(fatal) }
+            if let fatal = health.fatalError {
+                try captureTail()
+                throw MeetingTapeError.failure(fatal)
+            }
             report?.systemAvailable = health.systemAvailable
             report?.microphoneAvailable = health.microphoneAvailable
             if !health.systemAvailable && !health.microphoneAvailable {
@@ -342,7 +348,6 @@ public final class RecordingSession: @unchecked Sendable {
         let budgetFailure = watchdogFailure
         statusLock.unlock()
         if let budgetFailure, report?.state != .failed { fail(MeetingTapeError.failure(budgetFailure)) }
-        if let fatal = capture.health().fatalError, report?.state != .failed { fail(MeetingTapeError.failure(fatal)) }
         guard let value = report else { throw MeetingTapeError.noActiveSession }
         if value.state == .completed { return value }
         if value.state == .failed {
@@ -353,14 +358,8 @@ public final class RecordingSession: @unchecked Sendable {
         do {
             report?.state = .stopping
             if sleepingSince == nil {
-                try ingest()
-                capture.stop()
-                try ingest()
-                if let fatal = capture.health().fatalError { throw MeetingTapeError.failure(fatal) }
-                try timeline.flush()
-                let end = Int64(clock.elapsed * 48_000)
-                try render(until: end, health: capture.health())
-                report?.elapsedSeconds = Double(end) / 48_000
+                try captureTail()
+                report?.elapsedSeconds = Double(nextFrame) / 48_000
             } else {
                 let end = clock.elapsed
                 addInterval(start: sleepingSince!, end: end, source: nil, reason: "system sleep", degraded: false)
@@ -368,6 +367,8 @@ public final class RecordingSession: @unchecked Sendable {
                 report?.elapsedSeconds = Double(nextFrame) / 48_000
             }
             try checkpoint()
+            if let fatal = capture.health().fatalError { throw MeetingTapeError.failure(fatal) }
+            try finishPreservationWatch()
             report?.state = .finalizing
             publish()
             releaseResources()
@@ -379,6 +380,24 @@ public final class RecordingSession: @unchecked Sendable {
         } catch {
             fail(error)
             throw MeetingTapeError.failure("\(error); recovery materials: \(report?.recoveryPath ?? "unknown")")
+        }
+    }
+
+    private func captureTail() throws {
+        try ingest()
+        capture.stop()
+        try statusLock.withLock {
+            if let watchdogFailure { throw MeetingTapeError.failure(watchdogFailure) }
+        }
+        try ingest()
+        try timeline.flush()
+        try render(until: Int64(clock.elapsed * 48_000), health: capture.health())
+    }
+
+    private func finishPreservationWatch() throws {
+        try statusLock.withLock {
+            if let watchdogFailure { throw MeetingTapeError.failure(watchdogFailure) }
+            preservationWatch = .stopped
         }
     }
 
@@ -406,12 +425,8 @@ public final class RecordingSession: @unchecked Sendable {
             statusLock.lock()
             preservationWatch = .sleeping
             statusLock.unlock()
-            try ingest()
-            capture.stop()
-            try ingest()
-            try timeline.flush()
-            let now = clock.elapsed
-            try render(until: Int64(now * 48_000), health: capture.health())
+            try captureTail()
+            let now = Double(nextFrame) / 48_000
             sleepingSince = now
             bothUnavailableSince = nil
             report?.state = .interrupted
@@ -419,6 +434,7 @@ public final class RecordingSession: @unchecked Sendable {
             report?.systemAvailable = false
             report?.microphoneAvailable = false
             try checkpoint()
+            if let fatal = capture.health().fatalError { throw MeetingTapeError.failure(fatal) }
             publish()
         } catch { fail(error) }
     }
@@ -436,7 +452,7 @@ public final class RecordingSession: @unchecked Sendable {
         preservationWatch = .awake(lastCommit: ProcessInfo.processInfo.systemUptime)
         statusLock.unlock()
         do {
-            try capture.start(requireBothSources: false)
+            try capture.beginRun()
             let health = capture.health()
             report?.systemAvailable = health.systemAvailable
             report?.microphoneAvailable = health.microphoneAvailable

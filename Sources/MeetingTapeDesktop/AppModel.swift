@@ -19,7 +19,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var panelExpanded = false
-    @Published var panelPinned = UserDefaults.standard.object(forKey: "recordingPanelPinned") as? Bool ?? true {
+    @Published var panelPinned: Bool {
         didSet { defaults.set(panelPinned, forKey: "recordingPanelPinned"); onChange?() }
     }
     @Published var errorMessage: String?
@@ -43,14 +43,14 @@ final class AppModel: ObservableObject {
     var onOpenSettings: (() -> Void)?
     var onOpenMinutesSettings: (() -> Void)?
     @Published var settingsSection = SettingsSection.models
-    private let client = RecordingClient()
+    private let runRecordingCommand: @Sendable ([String]) async throws -> SessionSnapshot?
     let transcription = TranscriptionModel()
     lazy var minutes = MeetingMinutesModel(transcription: transcription, captions: liveCaptions)
     lazy var settingsPreferences = SettingsPreferences(transcription: transcription)
     let onboardingPlayback = OnboardingPlayback()
     let liveCaptions: LiveCaptionModel
-    private let files = LibraryFiles()
-    private let defaults = UserDefaults.standard
+    private let files: LibraryFiles
+    private let defaults: UserDefaults
     private var saveTask: Task<Void, Never>?
     private var waveformTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -61,12 +61,18 @@ final class AppModel: ObservableObject {
     private var libraryLoaded = false
     private var onboardingReviewed = false
 
-    init(liveCaptions: LiveCaptionModel = LiveCaptionModel()) {
+    init(liveCaptions: LiveCaptionModel = LiveCaptionModel(), files: LibraryFiles = LibraryFiles(),
+         defaults: UserDefaults = .standard,
+         runRecordingCommand: @escaping @Sendable ([String]) async throws -> SessionSnapshot? = RecordingClient().run) {
         self.liveCaptions = liveCaptions
-        outputDirectory = UserDefaults.standard.string(forKey: "outputDirectory")
+        self.runRecordingCommand = runRecordingCommand
+        self.files = files
+        self.defaults = defaults
+        panelPinned = defaults.object(forKey: "recordingPanelPinned") as? Bool ?? true
+        outputDirectory = defaults.string(forKey: "outputDirectory")
             ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape").path
-        keepRaw = UserDefaults.standard.bool(forKey: "keepRaw")
-        retainedRecoveryPath = UserDefaults.standard.string(forKey: "retainedRecoveryPath")
+        keepRaw = defaults.bool(forKey: "keepRaw")
+        retainedRecoveryPath = defaults.string(forKey: "retainedRecoveryPath")
     }
 
     var active: Bool {
@@ -80,7 +86,7 @@ final class AppModel: ObservableObject {
     func readyForUpdateExit() async -> Bool {
         guard await transcription.refresh(), !updateBusy else { return false }
         do {
-            let current = try await client.run(["status", "--json"])
+            let current = try await runRecordingCommand(["status", "--json"])
             return ![.starting, .recording, .interrupted, .stopping, .finalizing].contains(current?.state) && !updateBusy
         } catch { return false }
     }
@@ -171,7 +177,7 @@ final class AppModel: ObservableObject {
         let requestedRevision = revision
         defer { polling = false }
         do {
-            var value = try await client.run(["status", "--json"])
+            var value = try await runRecordingCommand(["status", "--json"])
             guard requestedRevision == revision, operation == nil else { return }
             if value?.state == .failed, value?.sessionID == defaults.string(forKey: "dismissedFailedSession") { value = nil }
             let previous = snapshot
@@ -228,7 +234,7 @@ final class AppModel: ObservableObject {
                 let granted = await AVCaptureDevice.requestAccess(for: .audio)
                 guard granted else { throw DesktopFailure(message: "请在系统设置的“隐私与安全性 → 麦克风”中允许 MeetingTape 使用麦克风。") }
                 try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
-                let value = try await client.run(["start", "--out", destination, "--json"] + (raw ? ["--keep-raw"] : []))
+                let value = try await runRecordingCommand(["start", "--out", destination, "--json"] + (raw ? ["--keep-raw"] : []))
                 guard let value, value.state == .recording else { throw DesktopFailure(message: "录音尚未就绪。") }
                 snapshot = value; activeTitle = defaultTitle(for: value)
                 if showingOnboarding { finishOnboarding() }
@@ -255,7 +261,7 @@ final class AppModel: ObservableObject {
         guard canStop, let expected = snapshot?.sessionID else { return false }
         revision += 1; operation = "正在保存录音"; errorMessage = nil; onChange?()
         do {
-            guard let value = try await client.run(["stop", "--session", expected, "--json"]) else { throw DesktopFailure(message: "未收到录音保存结果。") }
+            guard let value = try await runRecordingCommand(["stop", "--session", expected, "--json"]) else { throw DesktopFailure(message: "未收到录音保存结果。") }
             liveCaptions.observe(value)
             try acceptCompleted(value)
             snapshot = nil; operation = nil; savedMessage = libraryReadOnly ? "录音文件已保存；资料库整理信息未保存" : "已保存到资料库"; onChange?()
@@ -268,18 +274,32 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func recover() {
+    func recover() async {
         guard operation == nil, canRecover, let source = snapshot?.recoveryPath else { return }
-        revision += 1; operation = "正在恢复录音"; errorMessage = nil; onChange?()
-        Task {
-            do {
-                try FileManager.default.createDirectory(atPath: outputDirectory, withIntermediateDirectories: true)
-                guard let value = try await client.run(["recover", source, "--out", outputDirectory, "--json"]) else {
-                    throw DesktopFailure(message: "未收到恢复结果。")
-                }
-                try acceptCompleted(value); snapshot = nil; savedMessage = "录音已恢复到资料库"
-            } catch { errorMessage = error.localizedDescription }
-            operation = nil; onChange?()
+        revision += 1
+        operation = "正在保存已录音频"
+        errorMessage = nil
+        savedMessage = nil
+        panelExpanded = true
+        onChange?()
+        do {
+            try FileManager.default.createDirectory(atPath: outputDirectory, withIntermediateDirectories: true)
+            guard let value = try await runRecordingCommand(["recover", source, "--out", outputDirectory, "--json"]) else {
+                throw DesktopFailure(message: "未收到录音保存结果。")
+            }
+            try acceptCompleted(value)
+            liveCaptions.observe(value)
+            snapshot = nil
+            recoveryHasTimeline = nil
+            savedMessage = libraryReadOnly ? "录音文件已保存；资料库整理信息未保存" : "录音已恢复到资料库"
+            operation = nil
+            onChange?()
+            onOpenLibrary?()
+        } catch {
+            errorMessage = error.localizedDescription
+            operation = nil
+            panelExpanded = true
+            onChange?()
         }
     }
 
