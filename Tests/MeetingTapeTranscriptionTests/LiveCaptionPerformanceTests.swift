@@ -579,3 +579,124 @@ private func posixPermissions(of url: URL) throws -> Int {
         _ = try reader.readCommitted()
     }
 }
+
+
+@Test func directUpdateConnectionNeverRegressesCommittedFinalOrDropsHigherProgressSegments() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-direct-monotonic-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let storeA = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeB = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+
+    // Store A commits revision=2 final segment + a second final segment + a higher-progress draft on conn-1.
+    let connA = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 15, complete: false, state: "running", provider: .doubao)
+    let seg1Final = LiveCaptionSegment(id: "seg-1", start: 0, end: 5, text: "已提交定稿一", final: true, source: .merged, connectionID: "conn-1", revision: 2)
+    let seg2Final = LiveCaptionSegment(id: "seg-2", start: 5, end: 10, text: "已提交定稿二", final: true, source: .merged, connectionID: "conn-1", revision: 1)
+    let seg3Draft = LiveCaptionSegment(id: "seg-3", start: 10, end: 15, text: "更高进度草稿三", final: false, source: .merged, connectionID: "conn-1", revision: 1)
+    let afterA = try await storeA.updateConnection(sessionID, mode: .merged, connection: connA, segments: [seg1Final, seg2Final, seg3Draft])
+    #expect(afterA.segments.count == 3)
+
+    // Store B receives a late stale draft (revision=1, final=false) on the SAME connection via the direct updateConnection path,
+    // omitting seg-2 and seg-3.
+    let connBStale = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 4, complete: false, state: "running", provider: .doubao)
+    let seg1StaleDraft = LiveCaptionSegment(id: "seg-1", start: 0, end: 4, text: "迟到草稿一", final: false, source: .merged, connectionID: "conn-1", revision: 1)
+    let afterBStale = try await storeB.updateConnection(sessionID, mode: .merged, connection: connBStale, segments: [seg1StaleDraft])
+    try await storeB.flush(sessionID)
+
+    let onDisk1 = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(afterBStale.segments.first(where: { $0.id == "seg-1" }) == seg1Final)
+    #expect(onDisk1.segments.first(where: { $0.id == "seg-1" }) == seg1Final)
+    #expect(onDisk1.segments.first(where: { $0.id == "seg-2" }) == seg2Final)
+    #expect(onDisk1.segments.first(where: { $0.id == "seg-3" }) == seg3Draft)
+    #expect(onDisk1.connections.first(where: { $0.id == "conn-1" })?.end == 15)
+    #expect(onDisk1.updateRevision > afterA.updateRevision)
+
+    // Same-revision non-final draft must also never regress an already-final segment.
+    let seg1SameRevDraft = LiveCaptionSegment(id: "seg-1", start: 0, end: 5, text: "同版本非定稿", final: false, source: .merged, connectionID: "conn-1", revision: 2)
+    _ = try await storeB.updateConnection(sessionID, mode: .merged, connection: connBStale, segments: [seg1SameRevDraft])
+    try await storeB.flush(sessionID)
+    let onDisk2 = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(onDisk2.segments.first(where: { $0.id == "seg-1" }) == seg1Final)
+    #expect(onDisk2.segments.count == 3)
+
+    // A genuine higher-revision final update still advances cleanly.
+    let seg1Rev3 = LiveCaptionSegment(id: "seg-1", start: 0, end: 5, text: "修订三定稿", final: true, source: .merged, connectionID: "conn-1", revision: 3)
+    let connA2 = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 16, complete: false, state: "running", provider: .doubao)
+    _ = try await storeA.updateConnection(sessionID, mode: .merged, connection: connA2, segments: [seg1Rev3, seg2Final, seg3Draft])
+    let onDisk3 = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(onDisk3.segments.first(where: { $0.id == "seg-1" }) == seg1Rev3)
+    #expect(onDisk3.updateRevision > onDisk2.updateRevision)
+}
+
+@Test func pendingMutationMergePreservesTranslationOptionsAndMonotonicUpdateRevision() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-pending-merge-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let storeA = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeB = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+
+    var enOptions = SubtitleOptions()
+    enOptions.transcription = true
+    enOptions.translation = true
+    enOptions.targetLanguage = "en"
+
+    // Seed session and initial persisted connection so subsequent draft updates are throttled in-memory.
+    try await storeA.recordControls(sessionID, at: 0, mode: .merged, options: enOptions, newObserver: false, flushImmediately: true)
+    let conn = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 5, complete: false, state: "running", provider: .doubao)
+    let initial = LiveCaptionSegment(id: "seg-0", start: 0, end: 2, text: "开场定稿", final: true, source: .merged, connectionID: "conn-1", revision: 1)
+    let seeded = try await storeA.updateConnection(sessionID, mode: .merged, connection: conn, segments: [initial])
+    #expect(seeded.updateRevision == 2)
+
+    // Store A performs a throttled draft update WITH translation options + translationInputs (1 job enqueued),
+    // followed by 7 throttled draft updates on the same connection with options = nil.
+    let runID = UUID().uuidString.lowercased()
+    let draft1 = LiveCaptionSegment(id: "seg-draft", start: 2, end: 4, text: "需要翻译的草稿", final: false, source: .merged, connectionID: "conn-1", revision: 1)
+    let afterTranslateEnqueue = try await storeA.updateConnection(
+        sessionID,
+        mode: .merged,
+        connection: conn,
+        segments: [initial, draft1],
+        translationInputs: [draft1],
+        options: enOptions,
+        runID: runID
+    )
+    #expect(afterTranslateEnqueue.translationJobs.count == 1)
+
+    var lastCachedArchive = afterTranslateEnqueue
+    for rev in 2...8 {
+        let draft = LiveCaptionSegment(id: "seg-draft", start: 2, end: 4 + Double(rev) * 0.1, text: "草稿更新 \(rev)", final: false, source: .merged, connectionID: "conn-1", revision: rev)
+        lastCachedArchive = try await storeA.updateConnection(
+            sessionID,
+            mode: .merged,
+            connection: conn,
+            segments: [initial, draft],
+            translationInputs: [],
+            options: nil,
+            runID: ""
+        )
+    }
+    let cachedRevisionBeforeReplay = lastCachedArchive.updateRevision
+    #expect(cachedRevisionBeforeReplay >= 9)
+    #expect(lastCachedArchive.translationJobs.count == 1)
+
+    // Store B writes a coverage update to disk (disk updateRevision advances to 3, translationJobs = 0),
+    // forcing Store A to reload and replay its coalesced pendingMutations on flush.
+    try await storeB.recordControls(sessionID, at: 20, mode: .merged, options: enOptions, newObserver: false, flushImmediately: true)
+    let diskBeforeReplay = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(diskBeforeReplay.updateRevision < cachedRevisionBeforeReplay)
+    #expect(diskBeforeReplay.translationJobs.isEmpty)
+
+    try await storeA.flush(sessionID)
+    let afterReplay = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(afterReplay.translationJobs.count == 1)
+    #expect(afterReplay.translationJobs.first?.segmentID == "seg-draft")
+    #expect(afterReplay.translationJobs.first?.revision == 1)
+    #expect(afterReplay.translationJobs.first?.targetLanguage == "en")
+    #expect(afterReplay.coverage.first?.end == 20)
+    #expect(afterReplay.updateRevision == max(diskBeforeReplay.updateRevision, cachedRevisionBeforeReplay) + 1)
+    #expect(afterReplay.updateRevision > cachedRevisionBeforeReplay)
+}

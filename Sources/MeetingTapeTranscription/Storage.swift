@@ -56,9 +56,14 @@ public struct TranscriptionStore: Sendable {
         try Self.directory(self.root.appendingPathComponent("tasks"))
     }
     public static func directory(_ path: URL) throws {
-        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var info = stat()
-        guard lstat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(), info.st_mode & 0o077 == 0 else {
+        if lstat(path.path, &info) != 0 {
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            guard lstat(path.path, &info) == 0 else {
+                throw TranscriptionFailure("转写目录必须由当前用户拥有且仅自己可访问。")
+            }
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(), info.st_mode & 0o077 == 0 else {
             throw TranscriptionFailure("转写目录必须由当前用户拥有且仅自己可访问。")
         }
     }

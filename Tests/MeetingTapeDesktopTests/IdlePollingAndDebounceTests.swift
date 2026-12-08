@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Sparkle
 import Testing
 @testable import MeetingTapeCore
 @testable import MeetingTapeDesktop
@@ -544,4 +545,381 @@ func retainedFailedSessionDoesNotRewriteLiveCaptionArchiveRepeatedly() async thr
     let updatedArchive = try #require(try LiveCaptionStore(directory: root).readSnapshot(failed.sessionID))
     #expect(updatedArchive.updateRevision == 2)
     #expect(updatedArchive.coverage.last?.end == 45.0)
+}
+
+
+private func openFileDescriptorPaths(matchingPrefix prefix: String) -> [String] {
+    let normalizedPrefix = URL(fileURLWithPath: prefix).resolvingSymlinksInPath().path
+    var matched: [String] = []
+    var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    for fd in Int32(0)..<Int32(1024) {
+        if fcntl(fd, F_GETPATH, &pathBuf) == 0 {
+            let rawPath = String(decoding: pathBuf.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+            let path = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
+            if path == normalizedPrefix || path.hasPrefix(normalizedPrefix + "/") {
+                matched.append(path)
+            }
+        }
+    }
+    return matched
+}
+
+@Test @MainActor
+func transcriptionLaunchWindowExternalCLIRetryWakesIdleDesktopAndStartsPolling() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-launch-race-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let store = try TranscriptionStore(root: root)
+    var run = TranscriptRun(model: .moss, revision: "rev-1", sources: [.merged])
+    run.sources[0].state = .failed
+    let failedTask = TranscriptionTask(
+        schemaVersion: 2,
+        id: UUID().uuidString.lowercased(),
+        inputPath: "/tmp/recording.m4a",
+        inputSHA256: "abc123",
+        duration: 30,
+        createdAt: "2026-12-08T00:00:00Z",
+        primaryModel: .moss,
+        runs: [run],
+        recognitionMode: .merged,
+        nativeSourceMapping: false
+    )
+    try TranscriptionStore.directory(try store.taskDirectory(failedTask.id))
+    try store.save(failedTask)
+
+    // Inject an external CLI retry RIGHT AFTER initial scan reads the failed task (during checkCredentials),
+    // which previously fell into the startup window before DirectoryWatcher registration.
+    let injected = AtomicBoolBox(false)
+    let transcription = TranscriptionModel(storeRoot: root, pollInterval: .milliseconds(80)) {
+        if !injected.value {
+            injected.value = true
+            _ = try? TranscriptionManager.retry(failedTask.id, model: .moss, source: .merged, store: store, launchWorker: false)
+        }
+        return false
+    }
+    defer { transcription.stopMonitoring() }
+
+    transcription.launch()
+
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(3))
+    while clock.now < deadline {
+        if transcription.tasks.first?.runs.first?.sources.first?.state == .queued && transcription.isPollingTimerActive {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    #expect(transcription.tasks.first?.runs.first?.sources.first?.state == .queued)
+    #expect(transcription.isPollingTimerActive == true)
+}
+
+@Test @MainActor
+func appUpdaterProceedsWithPostponedRelaunchWhenAlreadyIdleWithoutSyncReentrancy() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-updater-idle-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+    let suite = "meetingtape-updater-idle-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let transcription = TranscriptionModel(storeRoot: root.appendingPathComponent("tr")) { false }
+    let captions = LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captions")))
+    let model = AppModel(
+        liveCaptions: captions,
+        files: LibraryFiles(directory: root.appendingPathComponent("library")),
+        defaults: defaults,
+        transcription: transcription,
+        runRecordingCommand: { _ in nil }
+    )
+    model.bindBusyObservers()
+    await transcription.refresh()
+    await model.poll()
+    #expect(model.updateBusy == false)
+
+    let updater = AppUpdater(model: model, startUpdaterController: false)
+    model.onUpdateBusyChange = { [weak updater] in updater?.updateState() }
+    updater.updateState()
+
+    let dummyController = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
+    let item = SUAppcastItem.empty()
+
+    // Case 1: App is continuously idle when Sparkle invokes shouldPostponeRelaunchForUpdate.
+    var resumedCount = 0
+    let postponed = updater.updater(dummyController.updater, shouldPostponeRelaunchForUpdate: item) {
+        resumedCount += 1
+    }
+    #expect(postponed == true)
+    // Must not re-enter installHandler synchronously inside the Sparkle delegate stack.
+    #expect(resumedCount == 0)
+
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(1))
+    while resumedCount == 0 && clock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(resumedCount == 1)
+    #expect(model.installingUpdate == true)
+    #expect(transcription.updating == true)
+
+    // Case 2: App is busy when postponed -> waits until updateBusy transitions to false.
+    updater.updater(dummyController.updater, didFinishUpdateCycleFor: .updates, error: nil)
+    captions.installingLocal = true
+    #expect(model.updateBusy == true)
+
+    var busyResumedCount = 0
+    let busyPostponed = updater.updater(dummyController.updater, shouldPostponeRelaunchForUpdate: item) {
+        busyResumedCount += 1
+    }
+    #expect(busyPostponed == true)
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(busyResumedCount == 0)
+
+    captions.installingLocal = false
+    let busyDeadline = clock.now.advanced(by: .seconds(1))
+    while busyResumedCount == 0 && clock.now < busyDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(busyResumedCount == 1)
+}
+
+@Test @MainActor
+func stopMonitoringDuringSuspendedInitialScanRegistersZeroWatchersAndLeaksZeroFDs() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-stop-race-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+    _ = try TranscriptionStore(root: root)
+
+    let enteredScan = AtomicBoolBox(false)
+    let allowFinish = DispatchSemaphore(value: 0)
+    let transcription = TranscriptionModel(storeRoot: root, pollInterval: .milliseconds(80)) {
+        enteredScan.value = true
+        _ = allowFinish.wait(timeout: .now() + .seconds(5))
+        return false
+    }
+
+    transcription.launch()
+
+    // Wait until initial scan is actively suspended inside worker.refresh().
+    let clock = ContinuousClock()
+    let enterDeadline = clock.now.advanced(by: .seconds(3))
+    while !enteredScan.value && clock.now < enterDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(enteredScan.value == true)
+
+    // Stop monitoring while initial scan is still suspended.
+    transcription.stopMonitoring()
+    #expect(transcription.activeWatcherCount == 0)
+
+    // Allow the suspended initial scan to complete.
+    allowFinish.signal()
+    try await Task.sleep(for: .milliseconds(200))
+
+    #expect(transcription.activeWatcherCount == 0)
+    #expect(transcription.isPollingTimerActive == false)
+    let leakedPaths = openFileDescriptorPaths(matchingPrefix: root.path)
+    #expect(leakedPaths.isEmpty)
+}
+
+@Test func transcriptionWorkerDoesNotNegativeCacheNilOnReadFailureTOCTOU() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-tr-negcache-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let store = try TranscriptionStore(root: root)
+    var run = TranscriptRun(model: .moss, revision: "rev-1", sources: [.merged])
+    run.sources[0].state = .succeeded
+    let task = TranscriptionTask(
+        schemaVersion: 2,
+        id: UUID().uuidString.lowercased(),
+        inputPath: "/tmp/recording.m4a",
+        inputSHA256: "abc123",
+        duration: 30,
+        createdAt: "2026-12-08T00:00:00Z",
+        primaryModel: .moss,
+        runs: [run],
+        recognitionMode: .merged,
+        nativeSourceMapping: false
+    )
+    try TranscriptionStore.directory(try store.taskDirectory(task.id))
+    try store.save(task)
+
+    let resultPath = try store.resultPath(task.id, model: .moss, source: .merged)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let validData = try encoder.encode(TranscriptResult(model: .moss, revision: "rev-1", segments: [TranscriptSegment(id: 0, start: 0, end: 5, text: "恢复后的正文")]))
+
+    // Write corrupt data of the EXACT same length first.
+    let corruptData = Data(repeating: UInt8(ascii: "x"), count: validData.count)
+    try corruptData.write(to: resultPath)
+    var origStat = stat()
+    #expect(stat(resultPath.path, &origStat) == 0)
+
+    let worker = TranscriptionWorker(storeRoot: root) { false }
+    let first = try await worker.refresh()
+    #expect(first.results[task.id]?[.moss] == nil)
+    #expect(await worker.resultDecodeCount == 0)
+
+    // Overwrite in place with valid JSON preserving exact inode, byte length, and mtime_nsec
+    // (simulating the post-failure stat TOCTOU where the file signature matches the new valid file).
+    let handle = try FileHandle(forWritingTo: resultPath)
+    try handle.seek(toOffset: 0)
+    try handle.write(contentsOf: validData)
+    try handle.close()
+    var times = [origStat.st_atimespec, origStat.st_mtimespec]
+    #expect(utimensat(AT_FDCWD, resultPath.path, &times, 0) == 0)
+
+    var afterStat = stat()
+    #expect(stat(resultPath.path, &afterStat) == 0)
+    #expect(afterStat.st_ino == origStat.st_ino)
+    #expect(afterStat.st_size == origStat.st_size)
+    #expect(afterStat.st_mtimespec.tv_sec == origStat.st_mtimespec.tv_sec)
+    #expect(afterStat.st_mtimespec.tv_nsec == origStat.st_mtimespec.tv_nsec)
+
+    // Because read failure must NOT negative-cache nil, the next refresh immediately decodes the valid file.
+    let second = try await worker.refresh()
+    #expect(await worker.resultDecodeCount == 1)
+    #expect(second.results[task.id]?[.moss]?.segments.first?.text == "恢复后的正文")
+}
+
+@Test @MainActor
+func credentialRefreshRequestedWhileBusyRunsWhenOperationFinishes() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-cred-busy-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    _ = try TranscriptionStore(root: root)
+
+    let configuredState = AtomicBoolBox(false)
+    let checks = AtomicCounter()
+    let transcription = TranscriptionModel(storeRoot: root, pollInterval: .seconds(60)) {
+        checks.increment()
+        return configuredState.value
+    }
+    defer { transcription.stopMonitoring() }
+
+    #expect(await transcription.refresh())
+    #expect(checks.value == 1)
+    #expect(transcription.inventory?.credentialConfigured == false)
+
+    // Start an operation so transcription.busy == true, then flip Keychain state and request refreshCredentialStatus() while busy.
+    var saveCompleted = false
+    transcription.save(TranscriptionSettings()) { passed in
+        saveCompleted = passed
+    }
+    #expect(transcription.busy == true)
+
+    configuredState.value = true
+    transcription.refreshCredentialStatus()
+
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(3))
+    while clock.now < deadline {
+        if saveCompleted && !transcription.busy && transcription.inventory?.credentialConfigured == true {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(saveCompleted == true)
+    #expect(transcription.busy == false)
+    #expect(checks.value >= 2)
+    #expect(transcription.inventory?.credentialConfigured == true)
+}
+
+@Test @MainActor
+func terminalCoverageWriteFailureRetriesOnSubsequentSameSnapshot() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-terminal-retry-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        _ = chmod(root.path, 0o700)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    let store = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let captions = LiveCaptionModel(enabled: false, store: store)
+
+    var failed = SessionSnapshot(recoveryPath: root.appendingPathComponent("rec").path)
+    failed.state = .failed
+    failed.elapsedSeconds = 42.3
+    failed.failureReason = "音频设备断开"
+
+    // Make directory read-only so the initial terminal coverage write fails.
+    #expect(chmod(root.path, 0o500) == 0)
+    captions.observe(failed)
+
+    let clock = ContinuousClock()
+    let failDeadline = clock.now.advanced(by: .seconds(2))
+    while captions.message == nil && clock.now < failDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(captions.message?.contains("字幕覆盖记录未保存") == true)
+    #expect(try LiveCaptionStore(directory: root).readSnapshot(failed.sessionID) == nil)
+
+    // Restore write permissions and pass the EXACT SAME terminal snapshot again; it must retry and persist.
+    #expect(chmod(root.path, 0o700) == 0)
+    captions.observe(failed)
+    try await captions.waitForSources(failed.sessionID)
+
+    let persisted = try #require(try LiveCaptionStore(directory: root).readSnapshot(failed.sessionID))
+    #expect(persisted.coverage.last?.end == 42.3)
+    #expect(captions.message == nil)
+
+    // Subsequent identical terminal snapshots must NOT trigger repeated writes once succeeded.
+    let writesAfterSuccess = await store.mainJSONWriteCount
+    for _ in 0..<3 {
+        captions.observe(failed)
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try await captions.waitForSources(failed.sessionID)
+    #expect(await store.mainJSONWriteCount == writesAfterSuccess)
+}
+
+@Test @MainActor
+func scheduledBackgroundFlushErrorSurfacesToLiveCaptionModelAndClearsOnRecovery() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-bg-flush-ui-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        _ = chmod(root.path, 0o700)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    let store = LiveCaptionStore(directory: root, flushInterval: .milliseconds(250))
+    let captions = LiveCaptionModel(enabled: false, store: store)
+
+    var active = SessionSnapshot(recoveryPath: root.appendingPathComponent("rec").path)
+    active.state = .recording
+    active.elapsedSeconds = 0
+    captions.observe(active, fromStart: true)
+
+    let clock = ContinuousClock()
+    let seedDeadline = clock.now.advanced(by: .seconds(2))
+    while await store.mainJSONWriteCount < 1 && clock.now < seedDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(await store.mainJSONWriteCount == 1)
+
+    // Refresh lastFlushedAt right before making the directory read-only, then enqueue a throttled
+    // dirty coverage update so it deterministically schedules a background flush (never immediate).
+    var opts = SubtitleOptions()
+    opts.transcription = false
+    opts.translation = false
+    try await store.recordControls(active.sessionID, at: 1.0, mode: .merged, options: opts, newObserver: false, flushImmediately: true)
+    #expect(chmod(root.path, 0o500) == 0)
+    try await store.recordControls(active.sessionID, at: 12.0, mode: .merged, options: opts, newObserver: false, flushImmediately: false)
+
+    // Background scheduled flush fails and must surface to LiveCaptionModel.message.
+    let errorDeadline = clock.now.advanced(by: .seconds(3))
+    while captions.message == nil && clock.now < errorDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(captions.message?.contains("实时字幕后台保存失败") == true)
+
+    // Restore permissions; scheduled retry flush succeeds and clears the background flush error from message.
+    #expect(chmod(root.path, 0o700) == 0)
+    let clearDeadline = clock.now.advanced(by: .seconds(4))
+    while captions.message != nil && clock.now < clearDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(captions.message == nil)
+    let onDisk = try #require(try LiveCaptionStore(directory: root).readSnapshot(active.sessionID))
+    #expect(onDisk.coverage.last?.end == 12.0)
 }

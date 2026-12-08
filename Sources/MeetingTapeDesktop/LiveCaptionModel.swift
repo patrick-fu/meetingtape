@@ -50,6 +50,8 @@ final class LiveCaptionModel: ObservableObject {
     private var observedAt = ProcessInfo.processInfo.systemUptime
     private var coverageAt = -1.0
     private var terminalRecorded = false
+    private var terminalRecordInFlight = false
+    private var backgroundFlushErrorMessage: String?
     private var controls: Task<Void, Never>?
     private var failedSource = false
     private var displayWrites: Task<Void, Never>?
@@ -62,6 +64,11 @@ final class LiveCaptionModel: ObservableObject {
         provider = SubtitleTranslationProvider(rawValue: UserDefaults.standard.string(forKey: "liveTranslationProvider") ?? "local") ?? .local
         recognitionProvider = LiveRecognitionProvider(rawValue: UserDefaults.standard.string(forKey: "liveRecognitionProvider") ?? "doubao") ?? .doubao
         self.store = store; self.makeSession = makeSession; self.translator = translator
+        store.setScheduledFlushErrorHandler { [weak self] sessionID, errorMessage in
+            Task { @MainActor [weak self] in
+                self?.handleScheduledFlushError(sessionID: sessionID, errorMessage: errorMessage)
+            }
+        }
     }
 
     var sessionID: String? { snapshot?.sessionID }
@@ -105,18 +112,37 @@ final class LiveCaptionModel: ObservableObject {
     }
 
     func observe(_ value: SessionSnapshot?, fromStart: Bool = false) {
-        guard let value else { snapshot = nil; terminalRecorded = false; retireCurrent(); return }
+        guard let value else {
+            snapshot = nil
+            terminalRecorded = false
+            terminalRecordInFlight = false
+            backgroundFlushErrorMessage = nil
+            retireCurrent()
+            return
+        }
         let changed = snapshot?.sessionID != value.sessionID
         snapshot = value; observedAt = ProcessInfo.processInfo.systemUptime
         if changed {
-            retireCurrent(); segments = []; message = nil; acceptedRevision = 0; coverageAt = -1; terminalRecorded = false
+            retireCurrent()
+            segments = []
+            message = nil
+            backgroundFlushErrorMessage = nil
+            acceptedRevision = 0
+            coverageAt = -1
+            terminalRecorded = false
+            terminalRecordInFlight = false
         }
         let terminal = [.completed, .failed].contains(value.state)
-        let enteredTerminal = terminal && !terminalRecorded
+        let enteredTerminal = terminal && !terminalRecorded && !terminalRecordInFlight
         let advancedCoverage = floor(value.elapsedSeconds) > floor(coverageAt)
         if changed || advancedCoverage || enteredTerminal {
-            if terminal { terminalRecorded = true }
-            recordControls(at: fromStart && changed ? 0 : value.elapsedSeconds, newObserver: changed && !fromStart, flushImmediately: terminal)
+            if terminal { terminalRecordInFlight = true }
+            recordControls(
+                at: fromStart && changed ? 0 : value.elapsedSeconds,
+                newObserver: changed && !fromStart,
+                flushImmediately: terminal,
+                marksTerminal: terminal
+            )
         }
         if [.completed, .failed].contains(value.state) {
             if let current, var job = jobs[current], job.sessionID == value.sessionID, !job.finishing {
@@ -236,15 +262,49 @@ final class LiveCaptionModel: ObservableObject {
         try await store.flush(sessionID)
     }
 
-    private func recordControls(at offset: Double, newObserver: Bool = false, flushImmediately: Bool = false) {
+    private func recordControls(at offset: Double, newObserver: Bool = false, flushImmediately: Bool = false, marksTerminal: Bool = false) {
         guard let snapshot else { return }
+        let sessionID = snapshot.sessionID
         let previous = controls, store = self.store, options = self.options
         let mode = snapshot.recognitionMode ?? .merged
         coverageAt = offset
         controls = Task { [weak self] in
             await previous?.value
-            do { try await store.recordControls(snapshot.sessionID, at: offset, mode: mode, options: options, newObserver: newObserver, flushImmediately: flushImmediately) }
-            catch { self?.message = "字幕覆盖记录未保存：\(error.localizedDescription)" }
+            do {
+                try await store.recordControls(sessionID, at: offset, mode: mode, options: options, newObserver: newObserver, flushImmediately: flushImmediately)
+                guard let self, self.snapshot?.sessionID == sessionID else { return }
+                if marksTerminal {
+                    self.terminalRecorded = true
+                    self.terminalRecordInFlight = false
+                }
+                if self.message?.hasPrefix("字幕覆盖记录未保存：") == true {
+                    self.message = self.backgroundFlushErrorMessage
+                }
+            } catch {
+                guard let self, self.snapshot?.sessionID == sessionID else { return }
+                if marksTerminal {
+                    self.terminalRecorded = false
+                    self.terminalRecordInFlight = false
+                }
+                self.message = "字幕覆盖记录未保存：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func handleScheduledFlushError(sessionID: String, errorMessage: String?) {
+        if let activeSessionID = snapshot?.sessionID,
+           activeSessionID.caseInsensitiveCompare(sessionID) != .orderedSame {
+            return
+        }
+        if let errorMessage {
+            let formatted = "实时字幕后台保存失败：\(errorMessage)"
+            backgroundFlushErrorMessage = formatted
+            message = formatted
+        } else if let previous = backgroundFlushErrorMessage {
+            backgroundFlushErrorMessage = nil
+            if message == previous {
+                message = nil
+            }
         }
     }
 
@@ -322,7 +382,7 @@ final class LiveCaptionModel: ObservableObject {
         guard value.sessionID == snapshot?.sessionID, value.updateRevision >= acceptedRevision else { return }
         let height = compactHeight
         acceptedRevision = value.updateRevision
-        segments = value.segments; message = value.message
+        segments = value.segments; message = value.message ?? backgroundFlushErrorMessage
         if compactHeight != height { onResize?() }
     }
 
@@ -332,7 +392,7 @@ final class LiveCaptionModel: ObservableObject {
         acceptedRevision = value.updateRevision
         let sources = (snapshot?.recognitionMode ?? .merged).sources
         failedSource = sources.contains { source in value.connections.last(where: { $0.source == source })?.state == "failed" }
-        segments = value.segments; message = value.message; connecting = false
+        segments = value.segments; message = value.message ?? backgroundFlushErrorMessage; connecting = false
         lagSeconds = value.connections.filter { $0.state == "running" }.compactMap(\.lagSeconds).max() ?? 0
         if compactHeight != height { onResize?() }
     }

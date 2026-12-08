@@ -98,22 +98,18 @@ actor TranscriptionWorker {
                         result: decoded.result
                     )
                     values[task.id, default: [:]][run.model] = decoded.result
-                } else {
-                    var currentSignatures: [TranscriptFileSignature?] = []
-                    currentSignatures.reserveCapacity(run.sources.count * 2)
-                    for source in run.sources {
-                        for partial in [false, true] {
-                            let url = try? store.resultPath(task.id, model: run.model, source: source.source, partial: partial)
-                            currentSignatures.append(url.flatMap(TranscriptFileSignature.of))
-                        }
-                    }
+                } else if signatures.allSatisfy({ $0 == nil }) {
                     resultCache[key] = CachedResult(
                         revision: run.revision,
                         runState: run.state,
                         sourceStates: sourceStates,
-                        signatures: currentSignatures,
+                        signatures: signatures,
                         result: nil
                     )
+                } else {
+                    // Do not negative-cache on read/decode failure when a file existed:
+                    // avoids TOCTOU caching nil under a newly replaced valid file's signature.
+                    resultCache.removeValue(forKey: key)
                 }
             }
         }
@@ -166,7 +162,11 @@ actor TranscriptionWorker {
         cachedCredentialConfigured = false
     }
 
-    func watchedDirectories() -> [URL] {
+    nonisolated func prepareWatchedDirectories() {
+        _ = try? TranscriptionStore(root: storeRoot)
+    }
+
+    nonisolated func watchedDirectories() -> [URL] {
         let resolvedRoot = storeRoot
             ?? ProcessInfo.processInfo.environment["MEETINGTAPE_TRANSCRIPTION_DIR"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape/transcription")
@@ -200,9 +200,13 @@ final class TranscriptionModel: ObservableObject {
     private var pollingWaiters: [CheckedContinuation<Void, Never>] = []
     private var operationRevision = 0
     private var timer: Task<Void, Never>?
+    private var launchTask: Task<Void, Never>?
     private var watcherDebounceTask: Task<Void, Never>?
     private var directoryWatchers: [DirectoryWatcher] = []
     private var monitoringStarted = false
+    private var monitoringGeneration: UInt64 = 0
+    private var pendingExternalRefresh = false
+    private var pendingCredentialRefresh = false
     private var existingRoot: URL?
     private var lastReportedUpdateBusy: Bool?
 
@@ -214,9 +218,14 @@ final class TranscriptionModel: ObservableObject {
     }
 
     deinit {
+        launchTask?.cancel()
         timer?.cancel()
         watcherDebounceTask?.cancel()
         for watcher in directoryWatchers { watcher.cancel() }
+    }
+
+    private func isMonitoringActive(generation: UInt64) -> Bool {
+        monitoringStarted && monitoringGeneration == generation
     }
 
     func launch() {
@@ -228,43 +237,65 @@ final class TranscriptionModel: ObservableObject {
                 if stale { UserDefaults.standard.set(try url.bookmarkData(options: .withSecurityScope), forKey: "transcriptionModelBookmark") }
             } catch { message = "已有模型目录访问凭据需要刷新，请在设置中重新选择目录。" }
         }
+        monitoringGeneration &+= 1
+        let generation = monitoringGeneration
         monitoringStarted = true
-        Task { [weak self] in
-            guard let self else { return }
+        launchTask?.cancel()
+        // Ensure store directories exist, then register directory watchers BEFORE the initial scan
+        // so initial scan never self-triggers watcher events and external CLI mutations during
+        // the startup window cannot be missed.
+        worker.prepareWatchedDirectories()
+        startDirectoryWatchers(generation: generation)
+        launchTask = Task { [weak self] in
+            guard let self, self.isMonitoringActive(generation: generation) else { return }
             await self.refresh()
-            await self.startDirectoryWatchers()
+            guard self.isMonitoringActive(generation: generation) else { return }
             self.updatePollingState()
         }
     }
 
     func stopMonitoring() {
         monitoringStarted = false
+        monitoringGeneration &+= 1
+        pendingExternalRefresh = false
+        launchTask?.cancel(); launchTask = nil
         timer?.cancel(); timer = nil
         watcherDebounceTask?.cancel(); watcherDebounceTask = nil
         for watcher in directoryWatchers { watcher.cancel() }
         directoryWatchers.removeAll()
     }
 
-    func notifyExternalChange() {
+    func notifyExternalChange(forGeneration expectedGeneration: UInt64? = nil) {
         guard monitoringStarted else { return }
+        if let expectedGeneration, expectedGeneration != monitoringGeneration { return }
+        let generation = monitoringGeneration
         watcherDebounceTask?.cancel()
         watcherDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(100))
-            guard !Task.isCancelled, let self, self.monitoringStarted else { return }
+            guard !Task.isCancelled, let self, self.isMonitoringActive(generation: generation) else { return }
+            if self.polling || self.busy {
+                self.pendingExternalRefresh = true
+                return
+            }
             await self.refresh()
+            guard self.isMonitoringActive(generation: generation) else { return }
             self.updatePollingState()
         }
     }
 
     var isPollingTimerActive: Bool { timer != nil }
+    var activeWatcherCount: Int { directoryWatchers.count }
 
-    private func startDirectoryWatchers() async {
+    private func startDirectoryWatchers(generation: UInt64) {
         for watcher in directoryWatchers { watcher.cancel() }
         directoryWatchers.removeAll()
-        let directories = await worker.watchedDirectories()
+        guard isMonitoringActive(generation: generation) else { return }
+        let directories = worker.watchedDirectories()
         for dir in directories {
             let watcher = DirectoryWatcher(directory: dir, onChange: { [weak self] in
-                Task { @MainActor [weak self] in self?.notifyExternalChange() }
+                Task { @MainActor [weak self] in
+                    self?.notifyExternalChange(forGeneration: generation)
+                }
             })
             directoryWatchers.append(watcher)
         }
@@ -302,17 +333,29 @@ final class TranscriptionModel: ObservableObject {
     }
 
     func refreshCredentialStatus() {
+        pendingCredentialRefresh = true
+        guard !busy, !polling else { return }
         Task { [weak self] in
             _ = await self?.refreshCredentialStatusNow()
         }
     }
 
     @discardableResult func refreshCredentialStatusNow() async -> Bool {
-        if polling { await withCheckedContinuation { pollingWaiters.append($0) } }
+        pendingCredentialRefresh = true
+        while polling { await withCheckedContinuation { pollingWaiters.append($0) } }
+        guard !busy else { return false }
         return await refresh(duringOperation: false, forceCredentialRefresh: true)
     }
 
+    private func schedulePendingRefreshIfNeeded() {
+        guard !busy, !polling, pendingCredentialRefresh || (pendingExternalRefresh && monitoringStarted) else { return }
+        Task { [weak self] in
+            _ = await self?.refresh()
+        }
+    }
+
     @discardableResult func refresh(duringOperation: Bool = false, forceCredentialRefresh: Bool = false) async -> Bool {
+        if forceCredentialRefresh { pendingCredentialRefresh = true }
         guard !polling, !busy || duringOperation else { return false }
         polling = true
         defer {
@@ -320,21 +363,36 @@ final class TranscriptionModel: ObservableObject {
             let waiters = pollingWaiters; pollingWaiters.removeAll()
             for waiter in waiters { waiter.resume() }
         }
-        let revision = operationRevision
-        do {
-            let snapshot = try await worker.refresh(forceCredentialRefresh: forceCredentialRefresh)
-            guard revision == operationRevision else { return false }
-            self.tasks = snapshot.tasks
-            self.results = snapshot.results
-            self.inventory = snapshot.inventory
-            stateLoaded = true
-            updatePollingState()
-            notifyUpdateBusyIfChanged()
-            return true
-        } catch {
-            if revision == operationRevision { message = error.localizedDescription }
-            return false
+        var overallSuccess = false
+        var firstPass = true
+        while firstPass || pendingCredentialRefresh || (pendingExternalRefresh && monitoringStarted) {
+            let shouldForceCredentials = pendingCredentialRefresh
+            if shouldForceCredentials { pendingCredentialRefresh = false }
+            let wasExternal = pendingExternalRefresh
+            if wasExternal { pendingExternalRefresh = false }
+            firstPass = false
+
+            let revision = operationRevision
+            do {
+                let snapshot = try await worker.refresh(forceCredentialRefresh: shouldForceCredentials)
+                guard revision == operationRevision else {
+                    if shouldForceCredentials { pendingCredentialRefresh = true }
+                    if wasExternal { pendingExternalRefresh = true }
+                    return overallSuccess
+                }
+                self.tasks = snapshot.tasks
+                self.results = snapshot.results
+                self.inventory = snapshot.inventory
+                stateLoaded = true
+                overallSuccess = true
+                updatePollingState()
+                notifyUpdateBusyIfChanged()
+            } catch {
+                if revision == operationRevision { message = error.localizedDescription }
+                return overallSuccess
+            }
         }
+        return overallSuccess
     }
 
     func task(for path: String) -> TranscriptionTask? { tasks.first { URL(fileURLWithPath: $0.inputPath).resolvingSymlinksInPath().path == URL(fileURLWithPath: path).resolvingSymlinksInPath().path } }
@@ -391,7 +449,9 @@ final class TranscriptionModel: ObservableObject {
                 message = "文件转写连接已验证，凭据已保存到钥匙串。"
             } catch { message = error.localizedDescription }
             await refreshAfterOperation(); completion(saved); busy = false
+            updatePollingState()
             notifyUpdateBusyIfChanged()
+            schedulePendingRefreshIfNeeded()
         }
     }
 
@@ -421,11 +481,12 @@ final class TranscriptionModel: ObservableObject {
             busy = false
             updatePollingState()
             notifyUpdateBusyIfChanged()
+            schedulePendingRefreshIfNeeded()
         }
     }
 
     private func refreshAfterOperation() async {
-        if polling { await withCheckedContinuation { pollingWaiters.append($0) } }
+        while polling { await withCheckedContinuation { pollingWaiters.append($0) } }
         await refresh(duringOperation: true)
     }
 }

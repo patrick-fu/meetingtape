@@ -130,15 +130,43 @@ struct SessionDiskState: Equatable, Sendable {
     var sidecar: DiskFileIdentity?
 }
 
+struct PendingTranslationEnqueue {
+    var inputs: [LiveCaptionSegment]
+    var options: SubtitleOptions
+    var runID: String
+    var glossary: [String: String]
+}
+
 enum PendingCaptionMutation {
     case recordControls(time: Double, mode: RecognitionMode, options: SubtitleOptions, newObserver: Bool)
-    case updateConnection(mode: RecognitionMode, connection: CaptionConnection, segments: [LiveCaptionSegment], translationInputs: [LiveCaptionSegment], options: SubtitleOptions?, runID: String)
+    case updateConnection(mode: RecognitionMode, connection: CaptionConnection, segments: [LiveCaptionSegment], translationBatches: [PendingTranslationEnqueue])
     case translationAck(jobID: String, attemptID: String, producerID: String, uptime: Double, date: Date)
 }
 
 public actor LiveCaptionStore {
+    public typealias ScheduledFlushErrorHandler = @Sendable (_ sessionID: String, _ errorMessage: String?) -> Void
+
+    private final class FlushErrorCallbackBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: ScheduledFlushErrorHandler?
+
+        func set(_ handler: ScheduledFlushErrorHandler?) {
+            lock.lock()
+            self.handler = handler
+            lock.unlock()
+        }
+
+        func invoke(sessionID: String, errorMessage: String?) {
+            lock.lock()
+            let current = handler
+            lock.unlock()
+            current?(sessionID, errorMessage)
+        }
+    }
+
     private let directory: URL
     private let flushInterval: Duration
+    private let flushErrorCallback = FlushErrorCallbackBox()
     private var cache: [String: CachedSession] = [:]
     private var flushTasks: [String: Task<Void, Never>] = [:]
     public private(set) var persistedBytesWritten: Int64 = 0
@@ -147,8 +175,13 @@ public actor LiveCaptionStore {
     public private(set) var lastScheduledFlushError: String?
     public private(set) var scheduledFlushErrors: [String: String] = [:]
 
+    public nonisolated func setScheduledFlushErrorHandler(_ handler: ScheduledFlushErrorHandler?) {
+        flushErrorCallback.set(handler)
+    }
+
     final class CachedSession {
         var archive: LiveCaptionArchive
+        var maxObservedRevision: Int
         var dirty = false
         var persistedOnDisk = false
         var diskState: SessionDiskState
@@ -163,11 +196,17 @@ public actor LiveCaptionStore {
         init(archive: LiveCaptionArchive, persistedOnDisk: Bool, diskState: SessionDiskState = SessionDiskState(),
              syncedObservationIDs: Set<String> = [], hasUnsyncedLegacyInlineObservations: Bool = false) {
             self.archive = archive
+            self.maxObservedRevision = archive.updateRevision
             self.persistedOnDisk = persistedOnDisk
             self.diskState = diskState
             self.syncedObservationIDs = syncedObservationIDs
             self.hasUnsyncedLegacyInlineObservations = hasUnsyncedLegacyInlineObservations
             rebuildIndices()
+        }
+
+        func bumpUpdateRevision() {
+            archive.updateRevision = max(archive.updateRevision, maxObservedRevision) + 1
+            maxObservedRevision = archive.updateRevision
         }
 
         func rebuildIndices() {
@@ -194,29 +233,38 @@ public actor LiveCaptionStore {
                     return
                 }
                 pendingMutations.append(mutation)
-            case let .updateConnection(mode, connection, segments, translationInputs, options, runID):
+            case let .updateConnection(mode, connection, segments, translationBatches):
                 if let idx = pendingMutations.lastIndex(where: {
-                    if case let .updateConnection(_, existingConn, _, _, _, _) = $0 {
+                    if case let .updateConnection(_, existingConn, _, _) = $0 {
                         return existingConn.id == connection.id
                     }
                     return false
                 }) {
-                    if case let .updateConnection(_, _, _, prevInputs, _, _) = pendingMutations[idx] {
-                        var mergedInputs = prevInputs
-                        for input in translationInputs {
-                            if let existingIdx = mergedInputs.firstIndex(where: { $0.id == input.id && $0.revision == input.revision }) {
-                                mergedInputs[existingIdx] = input
+                    if case let .updateConnection(_, _, _, prevBatches) = pendingMutations[idx] {
+                        var mergedBatches = prevBatches
+                        for batch in translationBatches where batch.options.translation && !batch.inputs.isEmpty {
+                            if let lastIdx = mergedBatches.indices.last,
+                               mergedBatches[lastIdx].options == batch.options,
+                               mergedBatches[lastIdx].runID == batch.runID {
+                                for input in batch.inputs {
+                                    if let existingIdx = mergedBatches[lastIdx].inputs.firstIndex(where: { $0.id == input.id && $0.revision == input.revision }) {
+                                        mergedBatches[lastIdx].inputs[existingIdx] = input
+                                    } else {
+                                        mergedBatches[lastIdx].inputs.append(input)
+                                    }
+                                }
+                                mergedBatches[lastIdx].glossary = batch.glossary
                             } else {
-                                mergedInputs.append(input)
+                                mergedBatches.append(batch)
                             }
                         }
+                        // `segments` and `connection` have already been monotonically merged against
+                        // `entry.archive` (which incorporates any previously pending state for this connection).
                         pendingMutations[idx] = .updateConnection(
                             mode: mode,
                             connection: connection,
                             segments: segments,
-                            translationInputs: mergedInputs,
-                            options: options,
-                            runID: runID
+                            translationBatches: mergedBatches
                         )
                         return
                     }
@@ -420,14 +468,21 @@ public actor LiveCaptionStore {
                 return cached
             }
             if let loaded = try readSnapshotDetailedLocked(sessionID) {
+                let previousCachedRevision = max(cached.maxObservedRevision, cached.archive.updateRevision)
+                let diskRevision = loaded.archive.updateRevision
                 cached.archive = loaded.archive
+                cached.maxObservedRevision = max(previousCachedRevision, diskRevision)
                 cached.persistedOnDisk = true
                 cached.diskState = loaded.diskState
                 cached.syncedObservationIDs = loaded.syncedObservationIDs
                 cached.hasUnsyncedLegacyInlineObservations = loaded.hasUnsyncedLegacyInlineObservations
                 cached.rebuildIndices()
-                if cached.dirty, !cached.pendingMutations.isEmpty {
-                    try replayPendingMutationsLocked(cached.pendingMutations, into: cached, sessionID: sessionID)
+                if cached.dirty {
+                    if !cached.pendingMutations.isEmpty {
+                        try replayPendingMutationsLocked(cached.pendingMutations, into: cached, sessionID: sessionID)
+                    }
+                    cached.archive.updateRevision = max(cached.archive.updateRevision, max(diskRevision, previousCachedRevision) + 1)
+                    cached.maxObservedRevision = cached.archive.updateRevision
                 }
                 return cached
             } else {
@@ -513,7 +568,7 @@ public actor LiveCaptionStore {
             )
             entry.lastFlushedAt = .now
             cache[key] = entry
-            clearScheduledFlushError(for: key)
+            clearScheduledFlushError(for: key, sessionID: value.sessionID)
         }
     }
 
@@ -570,7 +625,7 @@ public actor LiveCaptionStore {
                 return
             }
 
-            entry.archive.updateRevision += 1
+            entry.bumpUpdateRevision()
             entry.dirty = true
             entry.recordPending(.recordControls(time: time, mode: mode, options: options, newObserver: newObserver))
             commitEntry(entry, for: key)
@@ -638,11 +693,8 @@ public actor LiveCaptionStore {
             if entry.archive.translationSealedRuns.contains(runID) { return entry.archive }
 
             // Incremental O(incoming) validation of incoming segments and observations.
-            var incomingIDs: Set<String> = []
-            incomingIDs.reserveCapacity(segments.count)
             for segment in segments {
-                guard incomingIDs.insert(segment.id).inserted,
-                      Self.isValidSegment(segment) else {
+                guard Self.isValidSegment(segment) else {
                     throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
                 }
             }
@@ -662,41 +714,36 @@ public actor LiveCaptionStore {
                 }
             }
 
-            // Preserve existing translation text and detect newly finalized/changed final segments.
-            var hasNewFinalSegment = false
-            var mergedIncoming: [LiveCaptionSegment] = []
-            mergedIncoming.reserveCapacity(segments.count)
-            for raw in segments {
-                var segment = raw
-                if let old = entry.segmentByID[segment.id] {
-                    if old.translation?.targetLanguage == segment.translation?.targetLanguage {
-                        segment.translation?.text = old.translation?.text
-                    }
-                    if segment.final && (!old.final || old.revision != segment.revision || old.text != segment.text) {
-                        hasNewFinalSegment = true
-                    }
-                } else if segment.final {
-                    hasNewFinalSegment = true
-                }
-                mergedIncoming.append(segment)
-            }
+            // Unified monotonic merge: never let a lower revision overwrite a higher revision,
+            // never let a non-final draft regress an already-finalized segment, and never drop
+            // higher-progress segments already committed on disk for the same connection.
+            let merged = try Self.mergeConnectionSegments(
+                existingSegments: entry.archive.segments,
+                existingByID: entry.segmentByID,
+                connectionID: connection.id,
+                incoming: segments,
+                strictCrossConnection: true
+            )
 
-            // Keep segments from other connections and verify cross-connection ID uniqueness.
-            var otherCount = 0
-            for existing in entry.archive.segments where existing.connectionID != connection.id {
-                if incomingIDs.contains(existing.id) {
-                    throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
+            // Filter out stale translation inputs whose corresponding segment was rejected as stale.
+            let effectiveTranslationInputs: [LiveCaptionSegment]
+            if translationInputs.isEmpty {
+                effectiveTranslationInputs = []
+            } else {
+                effectiveTranslationInputs = translationInputs.filter { input in
+                    if let existing = entry.segmentByID[input.id],
+                       existing.connectionID == connection.id,
+                       Self.shouldKeepExistingSegment(existing, over: input) {
+                        return false
+                    }
+                    return true
                 }
-                otherCount += 1
-            }
-            guard otherCount + mergedIncoming.count <= 20_000 else {
-                throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
             }
 
             // Validate glossary/translation inputs before mutating state.
             let glossary: [String: String]
-            if let options, options.translation, !translationInputs.isEmpty {
-                for input in translationInputs {
+            if let options, options.translation, !effectiveTranslationInputs.isEmpty {
+                for input in effectiveTranslationInputs {
                     guard input.text.utf8.count <= 65536 else {
                         throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
                     }
@@ -717,22 +764,17 @@ public actor LiveCaptionStore {
             let previousPartial = entry.archive.partial
             let previousMessage = entry.archive.message
 
+            let effectiveConnection = previousConnection.map {
+                Self.mergeConnectionRecord(existing: $0, incoming: connection, hadStaleSegment: merged.hadStaleSegment)
+            } ?? connection
+
             entry.archive.schemaVersion = max(3, entry.archive.schemaVersion)
             entry.archive.recognitionMode = mode
-
-            if otherCount == 0 {
-                entry.archive.segments = mergedIncoming
-            } else {
-                entry.archive.segments.removeAll { $0.connectionID == connection.id }
-                entry.archive.segments.append(contentsOf: mergedIncoming)
-            }
-            if !Self.areSegmentsSorted(entry.archive.segments) {
-                entry.archive.segments.sort { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }
-            }
+            entry.archive.segments = merged.allSegments
             if let index = entry.archive.connections.firstIndex(where: { $0.id == connection.id }) {
-                entry.archive.connections[index] = connection
+                entry.archive.connections[index] = effectiveConnection
             } else {
-                entry.archive.connections.append(connection)
+                entry.archive.connections.append(effectiveConnection)
             }
 
             if !newObservations.isEmpty {
@@ -745,18 +787,25 @@ public actor LiveCaptionStore {
                 }
             }
 
-            if let options, options.translation {
+            var pendingTranslationBatches: [PendingTranslationEnqueue] = []
+            if let options, options.translation, !effectiveTranslationInputs.isEmpty {
                 entry.archive.schemaVersion = 3
-                entry.archive.enqueueTranslations(translationInputs, options: options, runID: runID, glossary: glossary)
+                entry.archive.enqueueTranslations(effectiveTranslationInputs, options: options, runID: runID, glossary: glossary)
                 guard entry.archive.translationJobs.count <= 60_000 else {
                     throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
                 }
+                pendingTranslationBatches.append(PendingTranslationEnqueue(
+                    inputs: effectiveTranslationInputs,
+                    options: options,
+                    runID: runID,
+                    glossary: glossary
+                ))
             }
             if !entry.archive.translationJobs.isEmpty {
                 entry.archive.projectTranslations()
             }
             entry.archive.refreshCompletion()
-            entry.archive.updateRevision += 1
+            entry.bumpUpdateRevision()
 
             // Keep segmentByID synchronized with current segments.
             entry.segmentByID.removeAll(keepingCapacity: true)
@@ -765,22 +814,20 @@ public actor LiveCaptionStore {
             entry.dirty = true
             entry.recordPending(.updateConnection(
                 mode: mode,
-                connection: connection,
-                segments: segments,
-                translationInputs: translationInputs,
-                options: options,
-                runID: runID
+                connection: effectiveConnection,
+                segments: merged.connectionSegments,
+                translationBatches: pendingTranslationBatches
             ))
             commitEntry(entry, for: key)
 
             let connectionChanged = previousConnection == nil
-                || previousConnection?.state != connection.state
-                || previousConnection?.complete != connection.complete
-                || ["completed", "cancelled", "failed"].contains(connection.state)
+                || previousConnection?.state != effectiveConnection.state
+                || previousConnection?.complete != effectiveConnection.complete
+                || ["completed", "cancelled", "failed"].contains(effectiveConnection.state)
             let completionStateChanged = entry.archive.complete != previousComplete
                 || entry.archive.partial != previousPartial
                 || entry.archive.message != previousMessage
-            let shouldFlushImmediately = isNew || !entry.persistedOnDisk || hasNewFinalSegment || connectionChanged || completionStateChanged
+            let shouldFlushImmediately = isNew || !entry.persistedOnDisk || merged.hasNewFinalSegment || connectionChanged || completionStateChanged
 
             if shouldFlushImmediately {
                 try flushKeyLocked(key, sessionID: sessionID)
@@ -791,68 +838,166 @@ public actor LiveCaptionStore {
         }
     }
 
+    private struct MergedConnectionSegments {
+        var allSegments: [LiveCaptionSegment]
+        var connectionSegments: [LiveCaptionSegment]
+        var hasNewFinalSegment: Bool
+        var hadStaleSegment: Bool
+    }
+
+    private nonisolated static func shouldKeepExistingSegment(_ existing: LiveCaptionSegment, over incoming: LiveCaptionSegment) -> Bool {
+        existing.revision > incoming.revision || (existing.final && !incoming.final)
+    }
+
+    private nonisolated static func mergeConnectionRecord(existing: CaptionConnection, incoming: CaptionConnection, hadStaleSegment: Bool) -> CaptionConnection {
+        let terminalStates = ["completed", "cancelled", "failed"]
+        if terminalStates.contains(existing.state) && !terminalStates.contains(incoming.state) {
+            return existing
+        }
+        var merged = incoming
+        if hadStaleSegment || (!terminalStates.contains(incoming.state) && existing.end > incoming.end) {
+            merged.end = max(existing.end, incoming.end)
+            merged.complete = existing.complete || incoming.complete
+        }
+        return merged
+    }
+
+    private nonisolated static func mergeConnectionSegments(
+        existingSegments: [LiveCaptionSegment],
+        existingByID: [String: LiveCaptionSegment],
+        connectionID: String,
+        incoming: [LiveCaptionSegment],
+        strictCrossConnection: Bool
+    ) throws -> MergedConnectionSegments {
+        var incomingIDs: Set<String> = []
+        incomingIDs.reserveCapacity(incoming.count)
+        var hasNewFinalSegment = false
+        var hadStaleSegment = false
+        var mergedForConnection: [LiveCaptionSegment] = []
+        mergedForConnection.reserveCapacity(incoming.count)
+
+        for raw in incoming {
+            if strictCrossConnection {
+                guard incomingIDs.insert(raw.id).inserted else {
+                    throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
+                }
+            } else {
+                guard incomingIDs.insert(raw.id).inserted else { continue }
+            }
+
+            var segment = raw
+            if let existing = existingByID[segment.id] {
+                if existing.connectionID != connectionID {
+                    if strictCrossConnection {
+                        throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
+                    }
+                    continue
+                }
+                if shouldKeepExistingSegment(existing, over: segment) {
+                    hadStaleSegment = true
+                    mergedForConnection.append(existing)
+                    continue
+                }
+                if existing.translation?.targetLanguage == segment.translation?.targetLanguage {
+                    segment.translation?.text = existing.translation?.text
+                }
+                if segment.final && (!existing.final || existing.revision != segment.revision || existing.text != segment.text) {
+                    hasNewFinalSegment = true
+                }
+            } else if segment.final {
+                hasNewFinalSegment = true
+            }
+            mergedForConnection.append(segment)
+        }
+
+        // Preserve segments from other connections and preserve committed/higher-progress segments
+        // on disk for this connection that aren't present in a stale incoming snapshot.
+        var otherSegments: [LiveCaptionSegment] = []
+        for existing in existingSegments {
+            if existing.connectionID != connectionID {
+                otherSegments.append(existing)
+            } else if !incomingIDs.contains(existing.id) && (existing.final || hadStaleSegment) {
+                mergedForConnection.append(existing)
+            }
+        }
+
+        guard otherSegments.count + mergedForConnection.count <= 20_000 else {
+            throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
+        }
+
+        var combined: [LiveCaptionSegment]
+        if otherSegments.isEmpty {
+            combined = mergedForConnection
+        } else {
+            combined = otherSegments
+            combined.append(contentsOf: mergedForConnection)
+        }
+        if !areSegmentsSorted(combined) {
+            combined.sort { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }
+        }
+        return MergedConnectionSegments(
+            allSegments: combined,
+            connectionSegments: mergedForConnection,
+            hasNewFinalSegment: hasNewFinalSegment,
+            hadStaleSegment: hadStaleSegment
+        )
+    }
+
     private func replayPendingMutationsLocked(_ mutations: [PendingCaptionMutation], into entry: CachedSession, sessionID: String) throws {
         for mutation in mutations {
             switch mutation {
             case let .recordControls(time, mode, options, newObserver):
-                let mutated = Self.applyRecordControlsMutation(to: &entry.archive, at: time, mode: mode, options: options, newObserver: newObserver)
-                if mutated {
-                    entry.archive.updateRevision += 1
-                }
-            case let .updateConnection(mode, connection, segments, translationInputs, options, runID):
+                _ = Self.applyRecordControlsMutation(to: &entry.archive, at: time, mode: mode, options: options, newObserver: newObserver)
+            case let .updateConnection(mode, connection, segments, translationBatches):
                 if let sealed = entry.archive.connections.first(where: { $0.id == connection.id }),
                    ["completed", "cancelled", "failed"].contains(sealed.state),
                    !["completed", "cancelled", "failed"].contains(connection.state) {
                     continue
                 }
-                if entry.archive.translationSealedRuns.contains(runID) { continue }
 
-                let incomingIDs = Set(segments.map(\.id))
-                var mergedIncoming: [LiveCaptionSegment] = []
-                mergedIncoming.reserveCapacity(segments.count)
-                for raw in segments {
-                    var segment = raw
-                    if let existing = entry.segmentByID[segment.id] {
-                        if existing.connectionID != connection.id { continue }
-                        if (existing.final && !segment.final) || existing.revision > segment.revision {
-                            mergedIncoming.append(existing)
-                            continue
-                        }
-                        if existing.translation?.targetLanguage == segment.translation?.targetLanguage {
-                            segment.translation?.text = existing.translation?.text
-                        }
-                    }
-                    mergedIncoming.append(segment)
-                }
-                // Preserve any finalized segments on disk for the same connection that aren't in the stale pending draft.
-                for existing in entry.archive.segments where existing.connectionID == connection.id && existing.final && !incomingIDs.contains(existing.id) {
-                    mergedIncoming.append(existing)
+                guard let merged = try? Self.mergeConnectionSegments(
+                    existingSegments: entry.archive.segments,
+                    existingByID: entry.segmentByID,
+                    connectionID: connection.id,
+                    incoming: segments,
+                    strictCrossConnection: false
+                ) else {
+                    continue
                 }
 
-                var updatedSegments = entry.archive.segments.filter { $0.connectionID != connection.id }
-                updatedSegments.append(contentsOf: mergedIncoming)
-                guard updatedSegments.count <= 20_000 else { continue }
-                if !Self.areSegmentsSorted(updatedSegments) {
-                    updatedSegments.sort { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }
-                }
+                let existingConn = entry.archive.connections.first(where: { $0.id == connection.id })
+                let effectiveConnection = existingConn.map {
+                    Self.mergeConnectionRecord(existing: $0, incoming: connection, hadStaleSegment: merged.hadStaleSegment)
+                } ?? connection
+
                 entry.archive.schemaVersion = max(3, entry.archive.schemaVersion)
                 entry.archive.recognitionMode = mode
-                entry.archive.segments = updatedSegments
+                entry.archive.segments = merged.allSegments
                 if let index = entry.archive.connections.firstIndex(where: { $0.id == connection.id }) {
-                    entry.archive.connections[index] = connection
+                    entry.archive.connections[index] = effectiveConnection
                 } else {
-                    entry.archive.connections.append(connection)
+                    entry.archive.connections.append(effectiveConnection)
                 }
-                if let options, options.translation, !translationInputs.isEmpty {
+                for batch in translationBatches where batch.options.translation && !batch.inputs.isEmpty {
+                    if !batch.runID.isEmpty, entry.archive.translationSealedRuns.contains(batch.runID) {
+                        continue
+                    }
+                    let validInputs = batch.inputs.filter { input in
+                        if let existing = entry.segmentByID[input.id],
+                           existing.connectionID == connection.id,
+                           Self.shouldKeepExistingSegment(existing, over: input) {
+                            return false
+                        }
+                        return true
+                    }
+                    guard !validInputs.isEmpty else { continue }
                     entry.archive.schemaVersion = 3
-                    let glossary = (try? ConfirmedTermStore().effective(recordingID: sessionID).glossary(target: options.targetLanguage)) ?? [:]
-                    entry.archive.enqueueTranslations(translationInputs, options: options, runID: runID, glossary: glossary)
+                    entry.archive.enqueueTranslations(validInputs, options: batch.options, runID: batch.runID, glossary: batch.glossary)
                 }
                 if !entry.archive.translationJobs.isEmpty {
                     entry.archive.projectTranslations()
                 }
                 entry.archive.refreshCompletion()
-                entry.archive.updateRevision += 1
                 entry.segmentByID.removeAll(keepingCapacity: true)
                 for segment in entry.archive.segments { entry.segmentByID[segment.id] = segment }
             case let .translationAck(jobID, attemptID, producerID, uptime, date):
@@ -1069,7 +1214,7 @@ public actor LiveCaptionStore {
         entry.lastFlushedAt = .now
         persistedBytesWritten += Int64(data.count)
         mainJSONWriteCount += 1
-        clearScheduledFlushError(for: key)
+        clearScheduledFlushError(for: key, sessionID: value.sessionID)
     }
 
     private func scheduleThrottledFlushLocked(for key: String, sessionID: String) throws {
@@ -1104,10 +1249,13 @@ public actor LiveCaptionStore {
         }
     }
 
-    private func clearScheduledFlushError(for key: String) {
-        scheduledFlushErrors.removeValue(forKey: key)
+    private func clearScheduledFlushError(for key: String, sessionID: String) {
+        let hadError = scheduledFlushErrors.removeValue(forKey: key) != nil
         if scheduledFlushErrors.isEmpty {
             lastScheduledFlushError = nil
+        }
+        if hadError {
+            flushErrorCallback.invoke(sessionID: sessionID, errorMessage: nil)
         }
     }
 
@@ -1120,8 +1268,10 @@ public actor LiveCaptionStore {
                 try flushKeyLocked(key, sessionID: sessionID)
             }
         } catch {
-            scheduledFlushErrors[key] = error.localizedDescription
-            lastScheduledFlushError = error.localizedDescription
+            let errorMessage = error.localizedDescription
+            scheduledFlushErrors[key] = errorMessage
+            lastScheduledFlushError = errorMessage
+            flushErrorCallback.invoke(sessionID: sessionID, errorMessage: errorMessage)
             if let current = cache[key], current.dirty {
                 scheduleRetryFlushTask(for: key)
             }
@@ -1140,7 +1290,7 @@ public actor LiveCaptionStore {
         return data
     }
 
-    private static func areSegmentsSorted(_ segments: [LiveCaptionSegment]) -> Bool {
+    private nonisolated static func areSegmentsSorted(_ segments: [LiveCaptionSegment]) -> Bool {
         guard segments.count > 1 else { return true }
         for index in 1..<segments.count {
             let lhs = segments[index - 1], rhs = segments[index]

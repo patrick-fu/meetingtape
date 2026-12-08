@@ -245,6 +245,7 @@ extension LiveCaptionStore {
         try withSessionLock(sessionID, shared: false, createDirectory: true) {
             guard let entry = try loadEntryLocked(sessionID), let i = entry.archive.translationJobs.firstIndex(where: { $0.id == id && $0.runID == runID && $0.state == .queued }) else { return nil }
             let previous = entry.archive
+            let previousMaxObserved = entry.maxObservedRevision
             let previousDirty = entry.dirty
             let previousPending = entry.pendingMutations
             entry.archive.translationJobs[i].state = .running
@@ -253,12 +254,13 @@ extension LiveCaptionStore {
             attempt.throttleSeconds = throttleSeconds
             attempt.retryWaitSeconds = job.attempts.last?.finishedAt.map { max(0, min(began, job.readyAt).timeIntervalSince($0)) } ?? 0
             entry.archive.translationJobs[i].attempts.append(attempt)
-            entry.archive.updateRevision += 1
+            entry.bumpUpdateRevision()
             entry.dirty = true
             do {
                 try flushEntryImmediatelyLocked(sessionID)
             } catch {
                 entry.archive = previous
+                entry.maxObservedRevision = previousMaxObserved
                 entry.dirty = previousDirty
                 entry.pendingMutations = previousPending
                 entry.rebuildIndices()
@@ -303,15 +305,17 @@ extension LiveCaptionStore {
         try withSessionLock(sessionID, shared: false, createDirectory: true) {
             guard let entry = try loadEntryLocked(sessionID), let i = entry.archive.translationJobs.firstIndex(where: { $0.id == job.id && $0.attempts.last?.id == job.attempts.last?.id }) else { throw TranscriptionFailure("译文任务不存在。") }
             let previous = entry.archive
+            let previousMaxObserved = entry.maxObservedRevision
             let previousDirty = entry.dirty
             let previousPending = entry.pendingMutations
             change(&entry.archive.translationJobs[i])
-            entry.archive.projectTranslations(); entry.archive.refreshCompletion(); entry.archive.updateRevision += 1
+            entry.archive.projectTranslations(); entry.archive.refreshCompletion(); entry.bumpUpdateRevision()
             entry.dirty = true
             do {
                 try flushEntryImmediatelyLocked(sessionID)
             } catch {
                 entry.archive = previous
+                entry.maxObservedRevision = previousMaxObserved
                 entry.dirty = previousDirty
                 entry.pendingMutations = previousPending
                 entry.rebuildIndices()
@@ -328,13 +332,14 @@ extension LiveCaptionStore {
             let (entry, isNew) = try loadOrCreateEntryLocked(sessionID)
             let key = try normalizedID(sessionID)
             let previous = entry.archive
+            let previousMaxObserved = entry.maxObservedRevision
             let previousDirty = entry.dirty
             let previousPending = entry.pendingMutations
             entry.archive.schemaVersion = 3
             if !entry.archive.translationSealedRuns.contains(runID) { entry.archive.translationSealedRuns.append(runID) }
             for i in entry.archive.translationJobs.indices where entry.archive.translationJobs[i].runID == runID && [.queued, .running].contains(entry.archive.translationJobs[i].state) { entry.archive.translationJobs[i].state = .interrupted }
             for i in entry.archive.connections.indices where !["completed", "cancelled", "failed"].contains(entry.archive.connections[i].state) { entry.archive.connections[i].state = "cancelled" }
-            entry.archive.projectTranslations(); entry.archive.refreshCompletion(); entry.archive.updateRevision += 1
+            entry.archive.projectTranslations(); entry.archive.refreshCompletion(); entry.bumpUpdateRevision()
             entry.dirty = true
             commitEntry(entry, for: key)
             do {
@@ -344,6 +349,7 @@ extension LiveCaptionStore {
                     removeEntry(for: key)
                 } else {
                     entry.archive = previous
+                    entry.maxObservedRevision = previousMaxObserved
                     entry.dirty = previousDirty
                     entry.pendingMutations = previousPending
                     entry.rebuildIndices()
@@ -380,16 +386,18 @@ extension LiveCaptionStore {
                 throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
             }
             let previous = entry.archive
+            let previousMaxObserved = entry.maxObservedRevision
             let previousDirty = entry.dirty
             let previousPending = entry.pendingMutations
             entry.archive.translationVersions.append(CaptionTranslationVersion(id: operationID, parentID: parentID, segments: parent.segments, title: "字幕译文 \(entry.archive.translationVersions.count + 2)"))
             entry.archive.translationJobs += jobs
-            entry.archive.schemaVersion = 3; entry.archive.projectTranslations(); entry.archive.updateRevision += 1
+            entry.archive.schemaVersion = 3; entry.archive.projectTranslations(); entry.bumpUpdateRevision()
             entry.dirty = true
             do {
                 try flushEntryImmediatelyLocked(sessionID)
             } catch {
                 entry.archive = previous
+                entry.maxObservedRevision = previousMaxObserved
                 entry.dirty = previousDirty
                 entry.pendingMutations = previousPending
                 entry.rebuildIndices()
