@@ -1,5 +1,14 @@
 # Change Log
 
+## v0.4.4 — 2026-12-09
+
+- Eliminate live-caption storage write amplification during long recordings using an in-memory session cache, an append-only observation sidecar, throttled flushes, and multi-instance file-locked monotonic merging.\
+  通过会话内存缓存、追加式观测日志、节流落盘与多实例文件锁单调合并，消除长录音实时字幕的存储写放大问题。
+- Replace idle 500 ms Desktop CLI subprocess polling with in-process host transport, self-healing directory watchers, cached transcript and Keychain reads, and decoupled update checks so the idle app spawns zero subprocesses and avoids unnecessary CPU wakeups.\
+  将桌面端空闲时的 500 ms CLI 子进程轮询改为进程内宿主通信、自愈目录监听、转写结果与钥匙串状态缓存及解耦更新检测，空闲状态下不再拉起子进程并显著降低 CPU 唤醒。
+- Add `manifest.json` fast-path checks with incremental audio span validation and window-state diffing to reduce redundant disk and UI work.\
+  为音频读取增加 `manifest.json` 快速路径与增量片段校验，并为窗口同步增加状态比对，减少冗余磁盘与界面刷新。
+
 ## v0.4.3 — 2026-12-03
 
 - Reconnect a disconnected or stalled system audio or microphone source independently, keeping the other source recording and preserving audio already captured.\
