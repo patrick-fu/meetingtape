@@ -700,3 +700,153 @@ private func posixPermissions(of url: URL) throws -> Int {
     #expect(afterReplay.updateRevision == max(diskBeforeReplay.updateRevision, cachedRevisionBeforeReplay) + 1)
     #expect(afterReplay.updateRevision > cachedRevisionBeforeReplay)
 }
+
+private func makeDoubaoServerFrame(json: [String: Any], final: Bool) throws -> Data {
+    let payload = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+    var packet = Data([0x11, final ? 0x92 : 0x90, 0x10, 0x00])
+    var size = UInt32(payload.count).bigEndian
+    withUnsafeBytes(of: &size) { packet.append(contentsOf: $0) }
+    packet.append(payload)
+    return packet
+}
+
+@Test func latePrefixSnapshotPreservesHigherProgressDraftWhileAuthoritativeRetractionWorks() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-prefix-stale-draft-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let storeA = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeB = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+
+    // Store A persists a finalized segment (0–5s) plus a higher-progress draft (5–11s) at connection.end = 12s.
+    let connA = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 12, complete: false, state: "running", provider: .doubao)
+    let seg1Final = LiveCaptionSegment(id: "conn-1:0", start: 0, end: 5, text: "已定稿前缀", final: true, source: .merged, connectionID: "conn-1", revision: 2)
+    let seg2Draft = LiveCaptionSegment(id: "conn-1:1", start: 5, end: 11, text: "后续草稿内容", final: false, source: .merged, connectionID: "conn-1", revision: 1)
+    let afterA = try await storeA.updateConnection(sessionID, mode: .merged, connection: connA, segments: [seg1Final, seg2Draft])
+    try await storeA.flush(sessionID)
+    #expect(afterA.segments == [seg1Final, seg2Draft])
+
+    // 1. Late stale snapshot from Store B with IDENTICAL prefix segment (same revision=2, final=true)
+    //    and earlier connection.end = 5s must NOT delete the 5–11s draft.
+    let connBEarlier = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 5, complete: false, state: "running", provider: .doubao)
+    let afterBEarlier = try await storeB.updateConnection(sessionID, mode: .merged, connection: connBEarlier, segments: [seg1Final])
+    try await storeB.flush(sessionID)
+    let onDisk1 = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(afterBEarlier.segments == [seg1Final, seg2Draft])
+    #expect(onDisk1.segments == [seg1Final, seg2Draft])
+    #expect(onDisk1.connections.first(where: { $0.id == "conn-1" })?.end == 12)
+
+    // 2. Late stale snapshot with IDENTICAL prefix segment and SAME connection.end = 12s
+    //    (strict no-progress subset, no revision/text/final/terminal advancement) must ALSO preserve 5–11s draft.
+    let connBSameEnd = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 12, complete: false, state: "running", provider: .doubao)
+    let afterBSameEnd = try await storeB.updateConnection(sessionID, mode: .merged, connection: connBSameEnd, segments: [seg1Final])
+    try await storeB.flush(sessionID)
+    let onDisk2 = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(afterBSameEnd.segments == [seg1Final, seg2Draft])
+    #expect(onDisk2.segments == [seg1Final, seg2Draft])
+    #expect(onDisk2.connections.first(where: { $0.id == "conn-1" })?.end == 12)
+
+    // 2b. Pending replay path: on a fresh session, Store C seeds [seg1Final] at end = 5s and queues a
+    //     throttled prefix update at end = 6s (unflushed); Store A then flushes [seg1Final, seg2Draft]
+    //     at end = 12s to disk; flushing Store C triggers reload + replayPendingMutationsLocked and must
+    //     preserve seg2Draft and connection.end = 12s.
+    let replaySessionID = UUID().uuidString.lowercased()
+    let storeC = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeD = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let connCSeed = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 5, complete: false, state: "running", provider: .doubao)
+    _ = try await storeC.updateConnection(replaySessionID, mode: .merged, connection: connCSeed, segments: [seg1Final])
+    let writesBeforePending = await storeC.mainJSONWriteCount
+    let connCStalePending = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 6, complete: false, state: "running", provider: .doubao)
+    _ = try await storeC.updateConnection(replaySessionID, mode: .merged, connection: connCStalePending, segments: [seg1Final])
+    #expect(await storeC.mainJSONWriteCount == writesBeforePending)
+    _ = try await storeD.updateConnection(replaySessionID, mode: .merged, connection: connA, segments: [seg1Final, seg2Draft])
+    try await storeD.flush(replaySessionID)
+    try await storeC.flush(replaySessionID)
+    let onDisk2b = try #require(try LiveCaptionStore(directory: root).readSnapshot(replaySessionID))
+    #expect(onDisk2b.segments == [seg1Final, seg2Draft])
+    #expect(onDisk2b.connections.first(where: { $0.id == "conn-1" })?.end == 12)
+
+    // 3. Normal authoritative draft retraction (progress advances to end = 13s and recognizer drops the draft)
+    //    must still work cleanly.
+    let connARetract = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 13, complete: false, state: "running", provider: .doubao)
+    let afterRetract = try await storeA.updateConnection(sessionID, mode: .merged, connection: connARetract, segments: [seg1Final])
+    try await storeA.flush(sessionID)
+    let onDisk3 = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(afterRetract.segments == [seg1Final])
+    #expect(onDisk3.segments == [seg1Final])
+    #expect(onDisk3.connections.first(where: { $0.id == "conn-1" })?.end == 13)
+}
+
+@Test func doubaoFinalFullTextFrameReplacesPriorDefiniteUtterancesWithoutDuplication() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-doubao-final-fulltext-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let connectionID = "conn-doubao-final"
+    let store = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    var buffer = CaptionDraftBuffer(connectionID: connectionID, source: .merged, options: SubtitleOptions())
+
+    // Frame 1: two definite utterances decoded through real DoubaoLiveCodec + CaptionDraftBuffer.
+    let frame1Data = try makeDoubaoServerFrame(
+        json: [
+            "result": [
+                "utterances": [
+                    ["start_time": 0.0, "end_time": 4000.0, "text": "第一句已定稿。", "definite": true],
+                    ["start_time": 4000.0, "end_time": 8000.0, "text": "第二句已定稿。", "definite": true]
+                ]
+            ]
+        ],
+        final: false
+    )
+    let decoded1 = try DoubaoLiveCodec.decode(frame1Data, origin: 0)
+    #expect(decoded1.hasResult && !decoded1.final)
+    #expect(decoded1.segments.count == 2)
+    #expect(decoded1.segments.allSatisfy { $0.final })
+
+    _ = buffer.receive(decoded1.segments)
+    #expect(buffer.segments.map(\.id) == ["\(connectionID):0", "\(connectionID):1"])
+    let runningConn1 = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8, complete: false, state: "running", provider: .doubao)
+    let afterFrame1 = try await store.updateConnection(sessionID, mode: .merged, connection: runningConn1, segments: buffer.segments)
+    #expect(afterFrame1.segments.map(\.text) == ["第一句已定稿。", "第二句已定稿。"])
+
+    // Frame 2: final Doubao frame with empty/omitted utterances and merged full text only.
+    let frame2Data = try makeDoubaoServerFrame(
+        json: [
+            "audio_info": ["duration": 8500.0],
+            "result": [
+                "text": "第一句已定稿。第二句已定稿。"
+            ]
+        ],
+        final: true
+    )
+    let decoded2 = try DoubaoLiveCodec.decode(frame2Data, origin: 0)
+    #expect(decoded2.hasResult && decoded2.final)
+    #expect(decoded2.segments.count == 1)
+    #expect(decoded2.segments[0].text == "第一句已定稿。第二句已定稿。")
+    #expect(decoded2.segments[0].final)
+
+    _ = buffer.receive(decoded2.segments)
+    #expect(buffer.segments.count == 1)
+    #expect(buffer.segments[0].id == "\(connectionID):0")
+    #expect(buffer.segments[0].revision == 2)
+
+    // Persist while connection is still running (as LiveSourceCaptionSession.receive does before completion)
+    // and then persist completion.
+    let runningConn2 = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8, complete: false, state: "running", provider: .doubao)
+    let afterFrame2Running = try await store.updateConnection(sessionID, mode: .merged, connection: runningConn2, segments: buffer.segments)
+    #expect(afterFrame2Running.segments.count == 1)
+    #expect(afterFrame2Running.segments.map(\.text) == ["第一句已定稿。第二句已定稿。"])
+
+    let completedConn = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8.5, complete: true, state: "completed", provider: .doubao)
+    let afterComplete = try await store.updateConnection(sessionID, mode: .merged, connection: completedConn, segments: buffer.segments)
+    let onDisk = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(afterComplete.segments.count == 1)
+    #expect(onDisk.segments.count == 1)
+    #expect(onDisk.segments[0].text == "第一句已定稿。第二句已定稿。")
+
+    let markdown = try TranscriptExportSnapshot(title: "豆包终帧全文", versions: [TranscriptExportVersion(live: onDisk)]).markdown(primary: "live")
+    let occurrences = markdown.components(separatedBy: "第二句已定稿。").count - 1
+    #expect(occurrences == 1)
+}

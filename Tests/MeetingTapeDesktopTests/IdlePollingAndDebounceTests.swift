@@ -923,3 +923,57 @@ func scheduledBackgroundFlushErrorSurfacesToLiveCaptionModelAndClearsOnRecovery(
     let onDisk = try #require(try LiveCaptionStore(directory: root).readSnapshot(active.sessionID))
     #expect(onDisk.coverage.last?.end == 12.0)
 }
+
+@Test @MainActor
+func scheduledBackgroundFlushRecoveryClearsMessageAfterStoppingObservation() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-bg-flush-stop-obs-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        _ = chmod(root.path, 0o700)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    let store = LiveCaptionStore(directory: root, flushInterval: .milliseconds(250))
+    let captions = LiveCaptionModel(enabled: false, store: store)
+
+    var active = SessionSnapshot(recoveryPath: root.appendingPathComponent("rec").path)
+    active.state = .recording
+    active.elapsedSeconds = 0
+    captions.observe(active, fromStart: true)
+
+    let clock = ContinuousClock()
+    let seedDeadline = clock.now.advanced(by: .seconds(2))
+    while await store.mainJSONWriteCount < 1 && clock.now < seedDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(await store.mainJSONWriteCount == 1)
+
+    var opts = SubtitleOptions()
+    opts.transcription = false
+    opts.translation = false
+    try await store.recordControls(active.sessionID, at: 1.0, mode: .merged, options: opts, newObserver: false, flushImmediately: true)
+    #expect(chmod(root.path, 0o500) == 0)
+    try await store.recordControls(active.sessionID, at: 12.0, mode: .merged, options: opts, newObserver: false, flushImmediately: false)
+
+    // Background flush fails and surfaces to LiveCaptionModel.message.
+    let errorDeadline = clock.now.advanced(by: .seconds(3))
+    while captions.message == nil && clock.now < errorDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(captions.message?.contains("实时字幕后台保存失败") == true)
+
+    // Stop observing the session while the background flush error is still displayed.
+    captions.observe(nil)
+    #expect(captions.sessionID == nil)
+
+    // Restore permissions; once background retry flush succeeds, the stale failure message must clear.
+    #expect(chmod(root.path, 0o700) == 0)
+    let clearDeadline = clock.now.advanced(by: .seconds(4))
+    while captions.message != nil && clock.now < clearDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(captions.message == nil)
+    #expect(await store.scheduledFlushErrors.isEmpty)
+    let onDisk = try #require(try LiveCaptionStore(directory: root).readSnapshot(active.sessionID))
+    #expect(onDisk.coverage.last?.end == 12.0)
+}

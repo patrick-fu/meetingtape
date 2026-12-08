@@ -685,7 +685,8 @@ public actor LiveCaptionStore {
         let key = try normalizedID(sessionID)
         return try withSessionLock(sessionID, shared: false, createDirectory: true) {
             let (entry, isNew) = try loadOrCreateEntryLocked(sessionID)
-            if let sealed = entry.archive.connections.first(where: { $0.id == connection.id }),
+            let previousConnection = entry.archive.connections.first(where: { $0.id == connection.id })
+            if let sealed = previousConnection,
                ["completed", "cancelled", "failed"].contains(sealed.state),
                !["completed", "cancelled", "failed"].contains(connection.state) {
                 return entry.archive
@@ -714,13 +715,15 @@ public actor LiveCaptionStore {
                 }
             }
 
-            // Unified monotonic merge: never let a lower revision overwrite a higher revision,
-            // never let a non-final draft regress an already-finalized segment, and never drop
-            // higher-progress segments already committed on disk for the same connection.
+            // Unified monotonic merge: distinguish stale/late snapshots from authoritative
+            // forward snapshots so stale prefixes never delete higher-progress drafts/finals,
+            // while authoritative updates (e.g. Doubao full-text final frames or normal draft
+            // retractions) cleanly replace the connection's segments without duplicating old ones.
             let merged = try Self.mergeConnectionSegments(
                 existingSegments: entry.archive.segments,
                 existingByID: entry.segmentByID,
-                connectionID: connection.id,
+                existingConnection: previousConnection,
+                incomingConnection: connection,
                 incoming: segments,
                 strictCrossConnection: true
             )
@@ -759,13 +762,12 @@ public actor LiveCaptionStore {
                 try appendSidecarEntriesLocked(sidecarRecords, sessionID: sessionID, entry: entry)
             }
 
-            let previousConnection = entry.archive.connections.first(where: { $0.id == connection.id })
             let previousComplete = entry.archive.complete
             let previousPartial = entry.archive.partial
             let previousMessage = entry.archive.message
 
             let effectiveConnection = previousConnection.map {
-                Self.mergeConnectionRecord(existing: $0, incoming: connection, hadStaleSegment: merged.hadStaleSegment)
+                Self.mergeConnectionRecord(existing: $0, incoming: connection, isStaleSnapshot: merged.isStaleSnapshot)
             } ?? connection
 
             entry.archive.schemaVersion = max(3, entry.archive.schemaVersion)
@@ -842,20 +844,28 @@ public actor LiveCaptionStore {
         var allSegments: [LiveCaptionSegment]
         var connectionSegments: [LiveCaptionSegment]
         var hasNewFinalSegment: Bool
-        var hadStaleSegment: Bool
+        var isStaleSnapshot: Bool
     }
 
     private nonisolated static func shouldKeepExistingSegment(_ existing: LiveCaptionSegment, over incoming: LiveCaptionSegment) -> Bool {
         existing.revision > incoming.revision || (existing.final && !incoming.final)
     }
 
-    private nonisolated static func mergeConnectionRecord(existing: CaptionConnection, incoming: CaptionConnection, hadStaleSegment: Bool) -> CaptionConnection {
+    private nonisolated static func segmentAdvances(_ incoming: LiveCaptionSegment, over existing: LiveCaptionSegment) -> Bool {
+        incoming.revision > existing.revision
+            || (!existing.final && incoming.final)
+            || incoming.text != existing.text
+            || abs(incoming.start - existing.start) > 1e-6
+            || abs(incoming.end - existing.end) > 1e-6
+    }
+
+    private nonisolated static func mergeConnectionRecord(existing: CaptionConnection, incoming: CaptionConnection, isStaleSnapshot: Bool) -> CaptionConnection {
         let terminalStates = ["completed", "cancelled", "failed"]
         if terminalStates.contains(existing.state) && !terminalStates.contains(incoming.state) {
             return existing
         }
         var merged = incoming
-        if hadStaleSegment || (!terminalStates.contains(incoming.state) && existing.end > incoming.end) {
+        if isStaleSnapshot || (!terminalStates.contains(incoming.state) && existing.end > incoming.end) {
             merged.end = max(existing.end, incoming.end)
             merged.complete = existing.complete || incoming.complete
         }
@@ -865,14 +875,18 @@ public actor LiveCaptionStore {
     private nonisolated static func mergeConnectionSegments(
         existingSegments: [LiveCaptionSegment],
         existingByID: [String: LiveCaptionSegment],
-        connectionID: String,
+        existingConnection: CaptionConnection?,
+        incomingConnection: CaptionConnection,
         incoming: [LiveCaptionSegment],
         strictCrossConnection: Bool
     ) throws -> MergedConnectionSegments {
+        let connectionID = incomingConnection.id
+        let terminalStates: Set<String> = ["completed", "cancelled", "failed"]
         var incomingIDs: Set<String> = []
         incomingIDs.reserveCapacity(incoming.count)
         var hasNewFinalSegment = false
         var hadStaleSegment = false
+        var hasSegmentProgress = false
         var mergedForConnection: [LiveCaptionSegment] = []
         mergedForConnection.reserveCapacity(incoming.count)
 
@@ -898,27 +912,60 @@ public actor LiveCaptionStore {
                     mergedForConnection.append(existing)
                     continue
                 }
+                if segmentAdvances(segment, over: existing) {
+                    hasSegmentProgress = true
+                }
                 if existing.translation?.targetLanguage == segment.translation?.targetLanguage {
                     segment.translation?.text = existing.translation?.text
                 }
                 if segment.final && (!existing.final || existing.revision != segment.revision || existing.text != segment.text) {
                     hasNewFinalSegment = true
                 }
-            } else if segment.final {
-                hasNewFinalSegment = true
+            } else {
+                hasSegmentProgress = true
+                if segment.final {
+                    hasNewFinalSegment = true
+                }
             }
             mergedForConnection.append(segment)
         }
 
-        // Preserve segments from other connections and preserve committed/higher-progress segments
-        // on disk for this connection that aren't present in a stale incoming snapshot.
+        // Partition existing segments into other connections vs omitted segments of this connection.
         var otherSegments: [LiveCaptionSegment] = []
+        var omittedSameConnectionSegments: [LiveCaptionSegment] = []
         for existing in existingSegments {
             if existing.connectionID != connectionID {
                 otherSegments.append(existing)
-            } else if !incomingIDs.contains(existing.id) && (existing.final || hadStaleSegment) {
-                mergedForConnection.append(existing)
+            } else if !incomingIDs.contains(existing.id) {
+                omittedSameConnectionSegments.append(existing)
             }
+        }
+
+        let existingIsTerminal = existingConnection.map { terminalStates.contains($0.state) } ?? false
+        let incomingIsTerminal = terminalStates.contains(incomingConnection.state)
+        let connectionAudioBehind = existingConnection.map { incomingConnection.end + 1e-6 < $0.end } ?? false
+        let connectionAudioAdvanced = existingConnection.map { incomingConnection.end > $0.end + 1e-6 } ?? false
+        let connectionStateRegressed = existingIsTerminal && !incomingIsTerminal
+        let enteredTerminalState = (!existingIsTerminal && incomingIsTerminal)
+            || (existingConnection.map { !$0.complete && incomingConnection.complete } ?? incomingConnection.complete)
+
+        // A strict subset of existing segments with no segment revision/text/final progress,
+        // no audio progress, and no terminal transition is treated as a stale prefix snapshot.
+        let isNoProgressStrictSubset = !omittedSameConnectionSegments.isEmpty
+            && !hasSegmentProgress
+            && !enteredTerminalState
+            && !connectionAudioAdvanced
+
+        let isStaleSnapshot = connectionAudioBehind
+            || connectionStateRegressed
+            || hadStaleSegment
+            || isNoProgressStrictSubset
+
+        // Protect all existing on-disk segments for this connection when the incoming snapshot is
+        // stale; otherwise trust the authoritative snapshot as the complete replacement so Doubao
+        // final full-text frames and normal draft retractions do not retain superseded segments.
+        if isStaleSnapshot {
+            mergedForConnection.append(contentsOf: omittedSameConnectionSegments)
         }
 
         guard otherSegments.count + mergedForConnection.count <= 20_000 else {
@@ -939,7 +986,7 @@ public actor LiveCaptionStore {
             allSegments: combined,
             connectionSegments: mergedForConnection,
             hasNewFinalSegment: hasNewFinalSegment,
-            hadStaleSegment: hadStaleSegment
+            isStaleSnapshot: isStaleSnapshot
         )
     }
 
@@ -949,7 +996,8 @@ public actor LiveCaptionStore {
             case let .recordControls(time, mode, options, newObserver):
                 _ = Self.applyRecordControlsMutation(to: &entry.archive, at: time, mode: mode, options: options, newObserver: newObserver)
             case let .updateConnection(mode, connection, segments, translationBatches):
-                if let sealed = entry.archive.connections.first(where: { $0.id == connection.id }),
+                let existingConn = entry.archive.connections.first(where: { $0.id == connection.id })
+                if let sealed = existingConn,
                    ["completed", "cancelled", "failed"].contains(sealed.state),
                    !["completed", "cancelled", "failed"].contains(connection.state) {
                     continue
@@ -958,16 +1006,16 @@ public actor LiveCaptionStore {
                 guard let merged = try? Self.mergeConnectionSegments(
                     existingSegments: entry.archive.segments,
                     existingByID: entry.segmentByID,
-                    connectionID: connection.id,
+                    existingConnection: existingConn,
+                    incomingConnection: connection,
                     incoming: segments,
                     strictCrossConnection: false
                 ) else {
                     continue
                 }
 
-                let existingConn = entry.archive.connections.first(where: { $0.id == connection.id })
                 let effectiveConnection = existingConn.map {
-                    Self.mergeConnectionRecord(existing: $0, incoming: connection, hadStaleSegment: merged.hadStaleSegment)
+                    Self.mergeConnectionRecord(existing: $0, incoming: connection, isStaleSnapshot: merged.isStaleSnapshot)
                 } ?? connection
 
                 entry.archive.schemaVersion = max(3, entry.archive.schemaVersion)

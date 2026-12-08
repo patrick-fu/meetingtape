@@ -51,7 +51,11 @@ final class LiveCaptionModel: ObservableObject {
     private var coverageAt = -1.0
     private var terminalRecorded = false
     private var terminalRecordInFlight = false
-    private var backgroundFlushErrorMessage: String?
+    private struct BackgroundFlushError {
+        var sessionID: String
+        var message: String
+    }
+    private var backgroundFlushError: BackgroundFlushError?
     private var controls: Task<Void, Never>?
     private var failedSource = false
     private var displayWrites: Task<Void, Never>?
@@ -111,12 +115,19 @@ final class LiveCaptionModel: ObservableObject {
         return snapshot.elapsedSeconds + (active ? max(0, ProcessInfo.processInfo.systemUptime - observedAt) : 0)
     }
 
+    private var activeBackgroundFlushErrorMessage: String? {
+        guard let error = backgroundFlushError else { return nil }
+        if let activeSessionID = snapshot?.sessionID {
+            return activeSessionID.caseInsensitiveCompare(error.sessionID) == .orderedSame ? error.message : nil
+        }
+        return error.message
+    }
+
     func observe(_ value: SessionSnapshot?, fromStart: Bool = false) {
         guard let value else {
             snapshot = nil
             terminalRecorded = false
             terminalRecordInFlight = false
-            backgroundFlushErrorMessage = nil
             retireCurrent()
             return
         }
@@ -126,7 +137,7 @@ final class LiveCaptionModel: ObservableObject {
             retireCurrent()
             segments = []
             message = nil
-            backgroundFlushErrorMessage = nil
+            backgroundFlushError = nil
             acceptedRevision = 0
             coverageAt = -1
             terminalRecorded = false
@@ -278,7 +289,7 @@ final class LiveCaptionModel: ObservableObject {
                     self.terminalRecordInFlight = false
                 }
                 if self.message?.hasPrefix("字幕覆盖记录未保存：") == true {
-                    self.message = self.backgroundFlushErrorMessage
+                    self.message = self.activeBackgroundFlushErrorMessage
                 }
             } catch {
                 guard let self, self.snapshot?.sessionID == sessionID else { return }
@@ -298,11 +309,12 @@ final class LiveCaptionModel: ObservableObject {
         }
         if let errorMessage {
             let formatted = "实时字幕后台保存失败：\(errorMessage)"
-            backgroundFlushErrorMessage = formatted
+            backgroundFlushError = BackgroundFlushError(sessionID: sessionID, message: formatted)
             message = formatted
-        } else if let previous = backgroundFlushErrorMessage {
-            backgroundFlushErrorMessage = nil
-            if message == previous {
+        } else if let previous = backgroundFlushError,
+                  previous.sessionID.caseInsensitiveCompare(sessionID) == .orderedSame {
+            backgroundFlushError = nil
+            if message == previous.message {
                 message = nil
             }
         }
@@ -382,7 +394,7 @@ final class LiveCaptionModel: ObservableObject {
         guard value.sessionID == snapshot?.sessionID, value.updateRevision >= acceptedRevision else { return }
         let height = compactHeight
         acceptedRevision = value.updateRevision
-        segments = value.segments; message = value.message ?? backgroundFlushErrorMessage
+        segments = value.segments; message = value.message ?? activeBackgroundFlushErrorMessage
         if compactHeight != height { onResize?() }
     }
 
@@ -392,7 +404,7 @@ final class LiveCaptionModel: ObservableObject {
         acceptedRevision = value.updateRevision
         let sources = (snapshot?.recognitionMode ?? .merged).sources
         failedSource = sources.contains { source in value.connections.last(where: { $0.source == source })?.state == "failed" }
-        segments = value.segments; message = value.message ?? backgroundFlushErrorMessage; connecting = false
+        segments = value.segments; message = value.message ?? activeBackgroundFlushErrorMessage; connecting = false
         lagSeconds = value.connections.filter { $0.state == "running" }.compactMap(\.lagSeconds).max() ?? 0
         if compactHeight != height { onResize?() }
     }
