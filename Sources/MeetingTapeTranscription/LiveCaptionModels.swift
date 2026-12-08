@@ -191,16 +191,19 @@ public actor LiveCaptionStore {
         var observationIndicesByKey: [ObservationLookupKey: [Int]] = [:]
         var syncedObservationIDs: Set<String> = []
         var hasUnsyncedLegacyInlineObservations = false
+        var externallyLoadedSegmentIDs: Set<String> = []
         var lastFlushedAt: ContinuousClock.Instant?
 
         init(archive: LiveCaptionArchive, persistedOnDisk: Bool, diskState: SessionDiskState = SessionDiskState(),
-             syncedObservationIDs: Set<String> = [], hasUnsyncedLegacyInlineObservations: Bool = false) {
+             syncedObservationIDs: Set<String> = [], hasUnsyncedLegacyInlineObservations: Bool = false,
+             externallyLoadedSegmentIDs: Set<String> = []) {
             self.archive = archive
             self.maxObservedRevision = archive.updateRevision
             self.persistedOnDisk = persistedOnDisk
             self.diskState = diskState
             self.syncedObservationIDs = syncedObservationIDs
             self.hasUnsyncedLegacyInlineObservations = hasUnsyncedLegacyInlineObservations
+            self.externallyLoadedSegmentIDs = externallyLoadedSegmentIDs
             rebuildIndices()
         }
 
@@ -470,12 +473,24 @@ public actor LiveCaptionStore {
             if let loaded = try readSnapshotDetailedLocked(sessionID) {
                 let previousCachedRevision = max(cached.maxObservedRevision, cached.archive.updateRevision)
                 let diskRevision = loaded.archive.updateRevision
+                let previousSegmentByID = cached.segmentByID
+                let previousExternalIDs = cached.externallyLoadedSegmentIDs
+                var nextExternalIDs: Set<String> = []
+                for segment in loaded.archive.segments {
+                    if let previous = previousSegmentByID[segment.id],
+                       !previousExternalIDs.contains(segment.id),
+                       Self.segmentContentMatches(previous, segment) {
+                        continue
+                    }
+                    nextExternalIDs.insert(segment.id)
+                }
                 cached.archive = loaded.archive
                 cached.maxObservedRevision = max(previousCachedRevision, diskRevision)
                 cached.persistedOnDisk = true
                 cached.diskState = loaded.diskState
                 cached.syncedObservationIDs = loaded.syncedObservationIDs
                 cached.hasUnsyncedLegacyInlineObservations = loaded.hasUnsyncedLegacyInlineObservations
+                cached.externallyLoadedSegmentIDs = nextExternalIDs
                 cached.rebuildIndices()
                 if cached.dirty {
                     if !cached.pendingMutations.isEmpty {
@@ -503,7 +518,8 @@ public actor LiveCaptionStore {
             persistedOnDisk: true,
             diskState: loaded.diskState,
             syncedObservationIDs: loaded.syncedObservationIDs,
-            hasUnsyncedLegacyInlineObservations: loaded.hasUnsyncedLegacyInlineObservations
+            hasUnsyncedLegacyInlineObservations: loaded.hasUnsyncedLegacyInlineObservations,
+            externallyLoadedSegmentIDs: Set(loaded.archive.segments.map(\.id))
         )
         cache[key] = entry
         return entry
@@ -725,7 +741,8 @@ public actor LiveCaptionStore {
                 existingConnection: previousConnection,
                 incomingConnection: connection,
                 incoming: segments,
-                strictCrossConnection: true
+                strictCrossConnection: true,
+                externallyLoadedSegmentIDs: entry.externallyLoadedSegmentIDs
             )
 
             // Filter out stale translation inputs whose corresponding segment was rejected as stale.
@@ -812,6 +829,12 @@ public actor LiveCaptionStore {
             // Keep segmentByID synchronized with current segments.
             entry.segmentByID.removeAll(keepingCapacity: true)
             for segment in entry.archive.segments { entry.segmentByID[segment.id] = segment }
+            if !entry.externallyLoadedSegmentIDs.isEmpty {
+                for id in merged.clearedExternalSegmentIDs {
+                    entry.externallyLoadedSegmentIDs.remove(id)
+                }
+                entry.externallyLoadedSegmentIDs = entry.externallyLoadedSegmentIDs.filter { entry.segmentByID[$0] != nil }
+            }
 
             entry.dirty = true
             entry.recordPending(.updateConnection(
@@ -843,6 +866,7 @@ public actor LiveCaptionStore {
     private struct MergedConnectionSegments {
         var allSegments: [LiveCaptionSegment]
         var connectionSegments: [LiveCaptionSegment]
+        var clearedExternalSegmentIDs: [String]
         var hasNewFinalSegment: Bool
         var isStaleSnapshot: Bool
     }
@@ -857,6 +881,17 @@ public actor LiveCaptionStore {
             || incoming.text != existing.text
             || abs(incoming.start - existing.start) > 1e-6
             || abs(incoming.end - existing.end) > 1e-6
+    }
+
+    private nonisolated static func segmentContentMatches(_ lhs: LiveCaptionSegment, _ rhs: LiveCaptionSegment) -> Bool {
+        lhs.id == rhs.id
+            && lhs.connectionID == rhs.connectionID
+            && lhs.source == rhs.source
+            && lhs.revision == rhs.revision
+            && lhs.final == rhs.final
+            && lhs.text == rhs.text
+            && abs(lhs.start - rhs.start) <= 1e-6
+            && abs(lhs.end - rhs.end) <= 1e-6
     }
 
     private nonisolated static func mergeConnectionRecord(existing: CaptionConnection, incoming: CaptionConnection, isStaleSnapshot: Bool) -> CaptionConnection {
@@ -878,7 +913,9 @@ public actor LiveCaptionStore {
         existingConnection: CaptionConnection?,
         incomingConnection: CaptionConnection,
         incoming: [LiveCaptionSegment],
-        strictCrossConnection: Bool
+        strictCrossConnection: Bool,
+        externallyLoadedSegmentIDs: Set<String> = [],
+        forceNoProgressStrictSubsetProtection: Bool = false
     ) throws -> MergedConnectionSegments {
         let connectionID = incomingConnection.id
         let terminalStates: Set<String> = ["completed", "cancelled", "failed"]
@@ -887,6 +924,7 @@ public actor LiveCaptionStore {
         var hasNewFinalSegment = false
         var hadStaleSegment = false
         var hasSegmentProgress = false
+        var clearedExternalSegmentIDs: [String] = []
         var mergedForConnection: [LiveCaptionSegment] = []
         mergedForConnection.reserveCapacity(incoming.count)
 
@@ -914,6 +952,9 @@ public actor LiveCaptionStore {
                 }
                 if segmentAdvances(segment, over: existing) {
                     hasSegmentProgress = true
+                    if !externallyLoadedSegmentIDs.isEmpty, externallyLoadedSegmentIDs.contains(segment.id) {
+                        clearedExternalSegmentIDs.append(segment.id)
+                    }
                 }
                 if existing.translation?.targetLanguage == segment.translation?.targetLanguage {
                     segment.translation?.text = existing.translation?.text
@@ -923,6 +964,9 @@ public actor LiveCaptionStore {
                 }
             } else {
                 hasSegmentProgress = true
+                if !externallyLoadedSegmentIDs.isEmpty, externallyLoadedSegmentIDs.contains(segment.id) {
+                    clearedExternalSegmentIDs.append(segment.id)
+                }
                 if segment.final {
                     hasNewFinalSegment = true
                 }
@@ -949,9 +993,16 @@ public actor LiveCaptionStore {
         let enteredTerminalState = (!existingIsTerminal && incomingIsTerminal)
             || (existingConnection.map { !$0.complete && incomingConnection.complete } ?? incomingConnection.complete)
 
-        // A strict subset of existing segments with no segment revision/text/final progress,
-        // no audio progress, and no terminal transition is treated as a stale prefix snapshot.
+        // Limit no-progress strict-subset protection to cross-instance conflict paths (pending
+        // replay or segments loaded from external disk progress) and already-finalized omitted
+        // segments, so a single producer with no external disk progress can retract its own
+        // non-final draft at the same connection.end.
+        let protectOmittedSubset = forceNoProgressStrictSubsetProtection
+            || (!externallyLoadedSegmentIDs.isEmpty && omittedSameConnectionSegments.contains { externallyLoadedSegmentIDs.contains($0.id) })
+            || omittedSameConnectionSegments.contains(where: \.final)
+
         let isNoProgressStrictSubset = !omittedSameConnectionSegments.isEmpty
+            && protectOmittedSubset
             && !hasSegmentProgress
             && !enteredTerminalState
             && !connectionAudioAdvanced
@@ -962,10 +1013,15 @@ public actor LiveCaptionStore {
             || isNoProgressStrictSubset
 
         // Protect all existing on-disk segments for this connection when the incoming snapshot is
-        // stale; otherwise trust the authoritative snapshot as the complete replacement so Doubao
-        // final full-text frames and normal draft retractions do not retain superseded segments.
+        // stale. For authoritative non-stale snapshots:
+        // - Empty incoming snapshots (e.g. Doubao final frames with {"text":"","utterances":[]})
+        //   must preserve already-finalized segments (and their projected translations).
+        // - Non-empty authoritative snapshots (e.g. Doubao merged full-text final frames or
+        //   same-producer draft retractions) cleanly replace the connection's segments.
         if isStaleSnapshot {
             mergedForConnection.append(contentsOf: omittedSameConnectionSegments)
+        } else if incoming.isEmpty {
+            mergedForConnection.append(contentsOf: omittedSameConnectionSegments.filter(\.final))
         }
 
         guard otherSegments.count + mergedForConnection.count <= 20_000 else {
@@ -985,6 +1041,7 @@ public actor LiveCaptionStore {
         return MergedConnectionSegments(
             allSegments: combined,
             connectionSegments: mergedForConnection,
+            clearedExternalSegmentIDs: clearedExternalSegmentIDs,
             hasNewFinalSegment: hasNewFinalSegment,
             isStaleSnapshot: isStaleSnapshot
         )
@@ -1009,7 +1066,9 @@ public actor LiveCaptionStore {
                     existingConnection: existingConn,
                     incomingConnection: connection,
                     incoming: segments,
-                    strictCrossConnection: false
+                    strictCrossConnection: false,
+                    externallyLoadedSegmentIDs: entry.externallyLoadedSegmentIDs,
+                    forceNoProgressStrictSubsetProtection: true
                 ) else {
                     continue
                 }
@@ -1048,6 +1107,12 @@ public actor LiveCaptionStore {
                 entry.archive.refreshCompletion()
                 entry.segmentByID.removeAll(keepingCapacity: true)
                 for segment in entry.archive.segments { entry.segmentByID[segment.id] = segment }
+                if !entry.externallyLoadedSegmentIDs.isEmpty {
+                    for id in merged.clearedExternalSegmentIDs {
+                        entry.externallyLoadedSegmentIDs.remove(id)
+                    }
+                    entry.externallyLoadedSegmentIDs = entry.externallyLoadedSegmentIDs.filter { entry.segmentByID[$0] != nil }
+                }
             case let .translationAck(jobID, attemptID, producerID, uptime, date):
                 if let jobIndex = entry.archive.translationJobs.firstIndex(where: { $0.id == jobID }),
                    let attemptIndex = entry.archive.translationJobs[jobIndex].attempts.lastIndex(where: { $0.id == attemptID }) {

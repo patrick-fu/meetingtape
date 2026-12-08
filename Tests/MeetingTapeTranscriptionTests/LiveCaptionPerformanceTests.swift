@@ -850,3 +850,185 @@ private func makeDoubaoServerFrame(json: [String: Any], final: Bool) throws -> D
     let occurrences = markdown.components(separatedBy: "第二句已定稿。").count - 1
     #expect(occurrences == 1)
 }
+
+@Test func doubaoEmptyFinalFramePreservesFinalizedSegmentsAndTranslations() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-doubao-empty-final-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    var enOptions = SubtitleOptions()
+    enOptions.translation = true
+    enOptions.targetLanguage = "en"
+    let connectionID = "conn-doubao-empty-final"
+
+    let frame1Data = try makeDoubaoServerFrame(
+        json: [
+            "result": [
+                "utterances": [
+                    ["start_time": 0.0, "end_time": 4000.0, "text": "第一句已定稿。", "definite": true],
+                    ["start_time": 4000.0, "end_time": 8000.0, "text": "第二句已定稿。", "definite": true]
+                ]
+            ]
+        ],
+        final: false
+    )
+    let emptyFinalFrameData = try makeDoubaoServerFrame(
+        json: [
+            "audio_info": ["duration": 8500.0],
+            "result": [
+                "text": "",
+                "utterances": []
+            ]
+        ],
+        final: true
+    )
+
+    func seedFinalizedSessionWithTranslations(store: LiveCaptionStore, sessionID: String) async throws -> CaptionDraftBuffer {
+        var buffer = CaptionDraftBuffer(connectionID: connectionID, source: .merged, options: enOptions)
+        let decoded1 = try DoubaoLiveCodec.decode(frame1Data, origin: 0)
+        #expect(decoded1.hasResult && !decoded1.final)
+        #expect(decoded1.segments.count == 2)
+        #expect(decoded1.segments.allSatisfy { $0.final })
+
+        let pendingInputs = buffer.receive(decoded1.segments)
+        #expect(pendingInputs.count == 2)
+
+        let runID = UUID().uuidString.lowercased()
+        let runningConn1 = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8, complete: false, state: "running", provider: .doubao)
+        let seeded = try await store.updateConnection(
+            sessionID,
+            mode: .merged,
+            connection: runningConn1,
+            segments: buffer.segments,
+            translationInputs: pendingInputs,
+            options: enOptions,
+            runID: runID
+        )
+        #expect(seeded.translationJobs.count == 2)
+
+        let translatedTexts = ["First finalized sentence.", "Second finalized sentence."]
+        for (index, job) in seeded.translationJobs.enumerated() {
+            let started = try #require(await store.startTranslation(sessionID, id: job.id, runID: runID))
+            let response = CaptionTranslation(targetLanguage: "en", text: translatedTexts[index], state: .translated, provider: enOptions.provider.rawValue)
+            _ = try await store.finishTranslation(sessionID, job: started, response: response, elapsed: 0.1)
+            _ = buffer.apply(response, id: job.segmentID, revision: job.revision)
+        }
+
+        let verified = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+        #expect(verified.segments.map(\.text) == ["第一句已定稿。", "第二句已定稿。"])
+        #expect(verified.segments.map { $0.translation?.text } == translatedTexts)
+        #expect(verified.segments.allSatisfy { $0.final && $0.translation?.state == .translated })
+        return buffer
+    }
+
+    // Path 1: same connection.end transitioning to completed on empty final frame.
+    let sessionCompleted = UUID().uuidString.lowercased()
+    let storeCompleted = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    var bufferCompleted = try await seedFinalizedSessionWithTranslations(store: storeCompleted, sessionID: sessionCompleted)
+
+    let decodedEmpty1 = try DoubaoLiveCodec.decode(emptyFinalFrameData, origin: 0)
+    #expect(decodedEmpty1.hasResult && decodedEmpty1.final && decodedEmpty1.segments.isEmpty)
+    _ = bufferCompleted.receive(decodedEmpty1.segments)
+    #expect(bufferCompleted.segments.isEmpty)
+
+    let completedSameEnd = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8, complete: true, state: "completed", provider: .doubao)
+    let afterCompleted = try await storeCompleted.updateConnection(sessionCompleted, mode: .merged, connection: completedSameEnd, segments: bufferCompleted.segments)
+    try await storeCompleted.flush(sessionCompleted)
+    let onDiskCompleted = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionCompleted))
+    #expect(afterCompleted.segments.map(\.text) == ["第一句已定稿。", "第二句已定稿。"])
+    #expect(afterCompleted.segments.map { $0.translation?.text } == ["First finalized sentence.", "Second finalized sentence."])
+    #expect(onDiskCompleted.segments.map(\.text) == ["第一句已定稿。", "第二句已定稿。"])
+    #expect(onDiskCompleted.segments.map { $0.translation?.text } == ["First finalized sentence.", "Second finalized sentence."])
+    #expect(onDiskCompleted.segments.allSatisfy { $0.final && $0.translation?.state == .translated })
+    #expect(onDiskCompleted.connections.first(where: { $0.id == connectionID })?.state == "completed")
+    #expect(onDiskCompleted.complete)
+
+    // Path 2: advancing connection.end while still running on empty final frame.
+    let sessionRunning = UUID().uuidString.lowercased()
+    let storeRunning = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    var bufferRunning = try await seedFinalizedSessionWithTranslations(store: storeRunning, sessionID: sessionRunning)
+
+    let decodedEmpty2 = try DoubaoLiveCodec.decode(emptyFinalFrameData, origin: 0)
+    #expect(decodedEmpty2.hasResult && decodedEmpty2.final && decodedEmpty2.segments.isEmpty)
+    _ = bufferRunning.receive(decodedEmpty2.segments)
+    #expect(bufferRunning.segments.isEmpty)
+
+    let runningAdvancedEnd = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8.5, complete: false, state: "running", provider: .doubao)
+    let afterRunning = try await storeRunning.updateConnection(sessionRunning, mode: .merged, connection: runningAdvancedEnd, segments: bufferRunning.segments)
+    try await storeRunning.flush(sessionRunning)
+    let onDiskRunning = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionRunning))
+    #expect(afterRunning.segments.map(\.text) == ["第一句已定稿。", "第二句已定稿。"])
+    #expect(afterRunning.segments.map { $0.translation?.text } == ["First finalized sentence.", "Second finalized sentence."])
+    #expect(onDiskRunning.segments.map(\.text) == ["第一句已定稿。", "第二句已定稿。"])
+    #expect(onDiskRunning.segments.map { $0.translation?.text } == ["First finalized sentence.", "Second finalized sentence."])
+    #expect(onDiskRunning.segments.allSatisfy { $0.final && $0.translation?.state == .translated })
+    #expect(onDiskRunning.connections.first(where: { $0.id == connectionID })?.end == 8.5)
+}
+
+@Test func sameProducerDraftRetractionAtSameEndSucceedsWhileCrossInstanceStalePrefixPreservesDraft() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-same-end-retract-vs-cross-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let seg1Final = LiveCaptionSegment(id: "conn-1:0", start: 0, end: 5, text: "第一句已定稿", final: true, source: .merged, connectionID: "conn-1", revision: 2)
+    let seg2DraftV1 = LiveCaptionSegment(id: "conn-1:1", start: 5, end: 11, text: "第二句草稿初版", final: false, source: .merged, connectionID: "conn-1", revision: 1)
+    let seg2DraftV2 = LiveCaptionSegment(id: "conn-1:1", start: 5, end: 11, text: "第二句草稿修订", final: false, source: .merged, connectionID: "conn-1", revision: 2)
+    let conn12 = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 12, complete: false, state: "running", provider: .doubao)
+
+    // 1. Same producer at identical connection.end = 12: revise second draft then retract it cleanly
+    //    (both without an intervening flush and after flushing to disk).
+    let sameProducerSession = UUID().uuidString.lowercased()
+    let singleStore = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    _ = try await singleStore.updateConnection(sameProducerSession, mode: .merged, connection: conn12, segments: [seg1Final, seg2DraftV1])
+    let afterRevise = try await singleStore.updateConnection(sameProducerSession, mode: .merged, connection: conn12, segments: [seg1Final, seg2DraftV2])
+    #expect(afterRevise.segments == [seg1Final, seg2DraftV2])
+
+    let afterSameEndRetract = try await singleStore.updateConnection(sameProducerSession, mode: .merged, connection: conn12, segments: [seg1Final])
+    try await singleStore.flush(sameProducerSession)
+    let onDiskSameProducer = try #require(try LiveCaptionStore(directory: root).readSnapshot(sameProducerSession))
+    #expect(afterSameEndRetract.segments == [seg1Final])
+    #expect(onDiskSameProducer.segments == [seg1Final])
+
+    // Re-introduce and flush draft at end = 12, then retract again on the same instance at end = 12.
+    let seg2DraftV3 = LiveCaptionSegment(id: "conn-1:1", start: 5, end: 11, text: "第二句再次草稿", final: false, source: .merged, connectionID: "conn-1", revision: 3)
+    _ = try await singleStore.updateConnection(sameProducerSession, mode: .merged, connection: conn12, segments: [seg1Final, seg2DraftV3])
+    try await singleStore.flush(sameProducerSession)
+    let afterFlushedRetract = try await singleStore.updateConnection(sameProducerSession, mode: .merged, connection: conn12, segments: [seg1Final])
+    try await singleStore.flush(sameProducerSession)
+    let onDiskAfterFlushedRetract = try #require(try LiveCaptionStore(directory: root).readSnapshot(sameProducerSession))
+    #expect(afterFlushedRetract.segments == [seg1Final])
+    #expect(onDiskAfterFlushedRetract.segments == [seg1Final])
+
+    // 2a. Cross-instance cold load at same connection.end = 12: Store B submits prefix-only [seg1Final]
+    //     after Store A persisted [seg1Final, seg2DraftV2]; must preserve Store A's higher-progress draft.
+    let crossColdSession = UUID().uuidString.lowercased()
+    let storeA = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeB = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    _ = try await storeA.updateConnection(crossColdSession, mode: .merged, connection: conn12, segments: [seg1Final, seg2DraftV2])
+    try await storeA.flush(crossColdSession)
+
+    let afterBCold = try await storeB.updateConnection(crossColdSession, mode: .merged, connection: conn12, segments: [seg1Final])
+    try await storeB.flush(crossColdSession)
+    let onDiskCrossCold = try #require(try LiveCaptionStore(directory: root).readSnapshot(crossColdSession))
+    #expect(afterBCold.segments == [seg1Final, seg2DraftV2])
+    #expect(onDiskCrossCold.segments == [seg1Final, seg2DraftV2])
+
+    // 2b. Cross-instance warm cache + external disk advance at same connection.end = 12:
+    //     Store C seeds [seg1Final] at end = 5; Store D advances disk to [seg1Final, seg2DraftV2] at end = 12;
+    //     Store C then submits prefix-only [seg1Final] at end = 12 and must preserve Store D's draft.
+    let crossWarmSession = UUID().uuidString.lowercased()
+    let storeC = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeD = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let conn5 = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 5, complete: false, state: "running", provider: .doubao)
+    _ = try await storeC.updateConnection(crossWarmSession, mode: .merged, connection: conn5, segments: [seg1Final])
+    try await storeC.flush(crossWarmSession)
+
+    _ = try await storeD.updateConnection(crossWarmSession, mode: .merged, connection: conn12, segments: [seg1Final, seg2DraftV2])
+    try await storeD.flush(crossWarmSession)
+
+    let afterCWarm = try await storeC.updateConnection(crossWarmSession, mode: .merged, connection: conn12, segments: [seg1Final])
+    try await storeC.flush(crossWarmSession)
+    let onDiskCrossWarm = try #require(try LiveCaptionStore(directory: root).readSnapshot(crossWarmSession))
+    #expect(afterCWarm.segments == [seg1Final, seg2DraftV2])
+    #expect(onDiskCrossWarm.segments == [seg1Final, seg2DraftV2])
+}
