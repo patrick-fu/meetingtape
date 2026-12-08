@@ -191,11 +191,13 @@ public actor LiveCaptionStore {
         var observationIndicesByKey: [ObservationLookupKey: [Int]] = [:]
         var syncedObservationIDs: Set<String> = []
         var hasUnsyncedLegacyInlineObservations = false
+        var syncedSegmentsByID: [String: LiveCaptionSegment] = [:]
         var externallyLoadedSegmentIDs: Set<String> = []
         var lastFlushedAt: ContinuousClock.Instant?
 
         init(archive: LiveCaptionArchive, persistedOnDisk: Bool, diskState: SessionDiskState = SessionDiskState(),
              syncedObservationIDs: Set<String> = [], hasUnsyncedLegacyInlineObservations: Bool = false,
+             syncedSegmentsByID: [String: LiveCaptionSegment] = [:],
              externallyLoadedSegmentIDs: Set<String> = []) {
             self.archive = archive
             self.maxObservedRevision = archive.updateRevision
@@ -203,6 +205,7 @@ public actor LiveCaptionStore {
             self.diskState = diskState
             self.syncedObservationIDs = syncedObservationIDs
             self.hasUnsyncedLegacyInlineObservations = hasUnsyncedLegacyInlineObservations
+            self.syncedSegmentsByID = syncedSegmentsByID
             self.externallyLoadedSegmentIDs = externallyLoadedSegmentIDs
             rebuildIndices()
         }
@@ -226,7 +229,7 @@ public actor LiveCaptionStore {
             }
         }
 
-        func recordPending(_ mutation: PendingCaptionMutation) {
+        func recordPending(_ mutation: PendingCaptionMutation, isStaleSnapshot: Bool = false) {
             switch mutation {
             case let .recordControls(time, mode, options, newObserver):
                 if !newObserver, let last = pendingMutations.last,
@@ -237,39 +240,48 @@ public actor LiveCaptionStore {
                 }
                 pendingMutations.append(mutation)
             case let .updateConnection(mode, connection, segments, translationBatches):
-                if let idx = pendingMutations.lastIndex(where: {
-                    if case let .updateConnection(_, existingConn, _, _) = $0 {
-                        return existingConn.id == connection.id
-                    }
-                    return false
-                }) {
-                    if case let .updateConnection(_, _, _, prevBatches) = pendingMutations[idx] {
-                        var mergedBatches = prevBatches
-                        for batch in translationBatches where batch.options.translation && !batch.inputs.isEmpty {
-                            if let lastIdx = mergedBatches.indices.last,
-                               mergedBatches[lastIdx].options == batch.options,
-                               mergedBatches[lastIdx].runID == batch.runID {
-                                for input in batch.inputs {
-                                    if let existingIdx = mergedBatches[lastIdx].inputs.firstIndex(where: { $0.id == input.id && $0.revision == input.revision }) {
-                                        mergedBatches[lastIdx].inputs[existingIdx] = input
-                                    } else {
-                                        mergedBatches[lastIdx].inputs.append(input)
-                                    }
-                                }
-                                mergedBatches[lastIdx].glossary = batch.glossary
-                            } else {
-                                mergedBatches.append(batch)
-                            }
+                if !isStaleSnapshot,
+                   let idx = pendingMutations.lastIndex(where: {
+                       if case let .updateConnection(_, existingConn, _, _) = $0 {
+                           return existingConn.id == connection.id
+                       }
+                       return false
+                   }) {
+                    if case let .updateConnection(_, _, prevSegments, prevBatches) = pendingMutations[idx] {
+                        let prevHasUnsyncedFinal = segments.isEmpty && prevSegments.contains { segment in
+                            guard segment.final else { return false }
+                            guard let synced = syncedSegmentsByID[segment.id] else { return true }
+                            return !LiveCaptionStore.segmentContentMatches(synced, segment)
                         }
-                        // `segments` and `connection` have already been monotonically merged against
-                        // `entry.archive` (which incorporates any previously pending state for this connection).
-                        pendingMutations[idx] = .updateConnection(
-                            mode: mode,
-                            connection: connection,
-                            segments: segments,
-                            translationBatches: mergedBatches
-                        )
-                        return
+                        if !prevHasUnsyncedFinal {
+                            var mergedBatches = prevBatches
+                            for batch in translationBatches where batch.options.translation && !batch.inputs.isEmpty {
+                                if let lastIdx = mergedBatches.indices.last,
+                                   mergedBatches[lastIdx].options == batch.options,
+                                   mergedBatches[lastIdx].runID == batch.runID {
+                                    for input in batch.inputs {
+                                        if let existingIdx = mergedBatches[lastIdx].inputs.firstIndex(where: { $0.id == input.id && $0.revision == input.revision }) {
+                                            mergedBatches[lastIdx].inputs[existingIdx] = input
+                                        } else {
+                                            mergedBatches[lastIdx].inputs.append(input)
+                                        }
+                                    }
+                                    mergedBatches[lastIdx].glossary = batch.glossary
+                                } else {
+                                    mergedBatches.append(batch)
+                                }
+                            }
+                            // Preserve the caller's raw incoming `segments` (never expanded with
+                            // preserved on-disk finalized segments) so replaying an empty final
+                            // frame against newer disk state cannot resurrect replaced utterances.
+                            pendingMutations[idx] = .updateConnection(
+                                mode: mode,
+                                connection: connection,
+                                segments: segments,
+                                translationBatches: mergedBatches
+                            )
+                            return
+                        }
                     }
                 }
                 pendingMutations.append(mutation)
@@ -473,13 +485,16 @@ public actor LiveCaptionStore {
             if let loaded = try readSnapshotDetailedLocked(sessionID) {
                 let previousCachedRevision = max(cached.maxObservedRevision, cached.archive.updateRevision)
                 let diskRevision = loaded.archive.updateRevision
-                let previousSegmentByID = cached.segmentByID
+                let previousSyncedByID = cached.syncedSegmentsByID
                 let previousExternalIDs = cached.externallyLoadedSegmentIDs
                 var nextExternalIDs: Set<String> = []
+                var nextSyncedByID: [String: LiveCaptionSegment] = [:]
+                nextSyncedByID.reserveCapacity(loaded.archive.segments.count)
                 for segment in loaded.archive.segments {
-                    if let previous = previousSegmentByID[segment.id],
+                    nextSyncedByID[segment.id] = segment
+                    if let synced = previousSyncedByID[segment.id],
                        !previousExternalIDs.contains(segment.id),
-                       Self.segmentContentMatches(previous, segment) {
+                       Self.segmentContentMatches(synced, segment) {
                         continue
                     }
                     nextExternalIDs.insert(segment.id)
@@ -490,6 +505,7 @@ public actor LiveCaptionStore {
                 cached.diskState = loaded.diskState
                 cached.syncedObservationIDs = loaded.syncedObservationIDs
                 cached.hasUnsyncedLegacyInlineObservations = loaded.hasUnsyncedLegacyInlineObservations
+                cached.syncedSegmentsByID = nextSyncedByID
                 cached.externallyLoadedSegmentIDs = nextExternalIDs
                 cached.rebuildIndices()
                 if cached.dirty {
@@ -504,6 +520,7 @@ public actor LiveCaptionStore {
                 // Disk file was removed externally; keep dirty unpersisted entry or drop clean stale entry.
                 cached.diskState = diskState
                 cached.persistedOnDisk = false
+                cached.syncedSegmentsByID.removeAll(keepingCapacity: true)
                 if !cached.dirty {
                     flushTasks.removeValue(forKey: key)?.cancel()
                     cache.removeValue(forKey: key)
@@ -519,6 +536,7 @@ public actor LiveCaptionStore {
             diskState: loaded.diskState,
             syncedObservationIDs: loaded.syncedObservationIDs,
             hasUnsyncedLegacyInlineObservations: loaded.hasUnsyncedLegacyInlineObservations,
+            syncedSegmentsByID: Self.segmentsByID(loaded.archive.segments),
             externallyLoadedSegmentIDs: Set(loaded.archive.segments.map(\.id))
         )
         cache[key] = entry
@@ -580,7 +598,8 @@ public actor LiveCaptionStore {
                 persistedOnDisk: true,
                 diskState: newDiskState,
                 syncedObservationIDs: Set(value.recognitionObservations.map(\.id)),
-                hasUnsyncedLegacyInlineObservations: false
+                hasUnsyncedLegacyInlineObservations: false,
+                syncedSegmentsByID: Self.segmentsByID(value.segments)
             )
             entry.lastFlushedAt = .now
             cache[key] = entry
@@ -839,10 +858,10 @@ public actor LiveCaptionStore {
             entry.dirty = true
             entry.recordPending(.updateConnection(
                 mode: mode,
-                connection: effectiveConnection,
-                segments: merged.connectionSegments,
+                connection: merged.isStaleSnapshot ? connection : effectiveConnection,
+                segments: segments,
                 translationBatches: pendingTranslationBatches
-            ))
+            ), isStaleSnapshot: merged.isStaleSnapshot)
             commitEntry(entry, for: key)
 
             let connectionChanged = previousConnection == nil
@@ -865,10 +884,16 @@ public actor LiveCaptionStore {
 
     private struct MergedConnectionSegments {
         var allSegments: [LiveCaptionSegment]
-        var connectionSegments: [LiveCaptionSegment]
         var clearedExternalSegmentIDs: [String]
         var hasNewFinalSegment: Bool
         var isStaleSnapshot: Bool
+    }
+
+    private nonisolated static func segmentsByID(_ segments: [LiveCaptionSegment]) -> [String: LiveCaptionSegment] {
+        var map: [String: LiveCaptionSegment] = [:]
+        map.reserveCapacity(segments.count)
+        for segment in segments { map[segment.id] = segment }
+        return map
     }
 
     private nonisolated static func shouldKeepExistingSegment(_ existing: LiveCaptionSegment, over incoming: LiveCaptionSegment) -> Bool {
@@ -914,8 +939,7 @@ public actor LiveCaptionStore {
         incomingConnection: CaptionConnection,
         incoming: [LiveCaptionSegment],
         strictCrossConnection: Bool,
-        externallyLoadedSegmentIDs: Set<String> = [],
-        forceNoProgressStrictSubsetProtection: Bool = false
+        externallyLoadedSegmentIDs: Set<String> = []
     ) throws -> MergedConnectionSegments {
         let connectionID = incomingConnection.id
         let terminalStates: Set<String> = ["completed", "cancelled", "failed"]
@@ -993,12 +1017,11 @@ public actor LiveCaptionStore {
         let enteredTerminalState = (!existingIsTerminal && incomingIsTerminal)
             || (existingConnection.map { !$0.complete && incomingConnection.complete } ?? incomingConnection.complete)
 
-        // Limit no-progress strict-subset protection to cross-instance conflict paths (pending
-        // replay or segments loaded from external disk progress) and already-finalized omitted
-        // segments, so a single producer with no external disk progress can retract its own
-        // non-final draft at the same connection.end.
-        let protectOmittedSubset = forceNoProgressStrictSubsetProtection
-            || (!externallyLoadedSegmentIDs.isEmpty && omittedSameConnectionSegments.contains { externallyLoadedSegmentIDs.contains($0.id) })
+        // Limit no-progress strict-subset protection to segments that truly came from or changed
+        // via external disk updates (compared against the last-synced baseline) and already-finalized
+        // omitted segments, so a single producer can retract its own non-final draft at the same
+        // connection.end even if another instance updates non-segment fields (e.g. recordControls).
+        let protectOmittedSubset = (!externallyLoadedSegmentIDs.isEmpty && omittedSameConnectionSegments.contains { externallyLoadedSegmentIDs.contains($0.id) })
             || omittedSameConnectionSegments.contains(where: \.final)
 
         let isNoProgressStrictSubset = !omittedSameConnectionSegments.isEmpty
@@ -1040,7 +1063,6 @@ public actor LiveCaptionStore {
         }
         return MergedConnectionSegments(
             allSegments: combined,
-            connectionSegments: mergedForConnection,
             clearedExternalSegmentIDs: clearedExternalSegmentIDs,
             hasNewFinalSegment: hasNewFinalSegment,
             isStaleSnapshot: isStaleSnapshot
@@ -1067,8 +1089,7 @@ public actor LiveCaptionStore {
                     incomingConnection: connection,
                     incoming: segments,
                     strictCrossConnection: false,
-                    externallyLoadedSegmentIDs: entry.externallyLoadedSegmentIDs,
-                    forceNoProgressStrictSubsetProtection: true
+                    externallyLoadedSegmentIDs: entry.externallyLoadedSegmentIDs
                 ) else {
                     continue
                 }
@@ -1324,6 +1345,7 @@ public actor LiveCaptionStore {
         entry.pendingMutations.removeAll(keepingCapacity: true)
         entry.persistedOnDisk = true
         entry.diskState.main = DiskFileIdentity.of(path)
+        entry.syncedSegmentsByID = Self.segmentsByID(value.segments)
         entry.lastFlushedAt = .now
         persistedBytesWritten += Int64(data.count)
         mainJSONWriteCount += 1

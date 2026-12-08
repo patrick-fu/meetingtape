@@ -1032,3 +1032,188 @@ private func makeDoubaoServerFrame(json: [String: Any], final: Bool) throws -> D
     #expect(afterCWarm.segments == [seg1Final, seg2DraftV2])
     #expect(onDiskCrossWarm.segments == [seg1Final, seg2DraftV2])
 }
+
+
+@Test func pendingEmptyFinalFrameReplayDoesNotResurrectReplacedUtterances() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-empty-final-replay-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        _ = chmod(root.path, 0o700)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    let connectionID = "conn-doubao-empty-replay"
+    let frame1Data = try makeDoubaoServerFrame(
+        json: [
+            "result": [
+                "utterances": [
+                    ["start_time": 0.0, "end_time": 4000.0, "text": "第一句已定稿。", "definite": true],
+                    ["start_time": 4000.0, "end_time": 8000.0, "text": "第二句已定稿。", "definite": true]
+                ]
+            ]
+        ],
+        final: false
+    )
+    let emptyFinalFrameData = try makeDoubaoServerFrame(
+        json: [
+            "audio_info": ["duration": 8500.0],
+            "result": [
+                "text": "",
+                "utterances": []
+            ]
+        ],
+        final: true
+    )
+    let fullTextFinalFrameData = try makeDoubaoServerFrame(
+        json: [
+            "audio_info": ["duration": 8500.0],
+            "result": [
+                "text": "第一句已定稿。第二句已定稿。"
+            ]
+        ],
+        final: true
+    )
+
+    let decoded1 = try DoubaoLiveCodec.decode(frame1Data, origin: 0)
+    let decodedEmpty = try DoubaoLiveCodec.decode(emptyFinalFrameData, origin: 0)
+    let decodedFullText = try DoubaoLiveCodec.decode(fullTextFinalFrameData, origin: 0)
+    #expect(decoded1.segments.count == 2)
+    #expect(decodedEmpty.final && decodedEmpty.segments.isEmpty)
+    #expect(decodedFullText.final && decodedFullText.segments.count == 1)
+
+    let runningConn1 = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8, complete: false, state: "running", provider: .doubao)
+    let runningConnAdvanced = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8.5, complete: false, state: "running", provider: .doubao)
+    let completedConn = CaptionConnection(id: connectionID, source: .merged, start: 0, end: 8.5, complete: true, state: "completed", provider: .doubao)
+
+    // 1. Store A stages a completed empty final frame (pending replay after transient flush failure);
+    //    Store B writes the merged full-text final frame and marks the connection completed;
+    //    when Store A flushes and replays, the second sentence must appear only once in archive and Markdown.
+    let completedReplaySession = UUID().uuidString.lowercased()
+    let storeA = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeB = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+
+    var bufferA = CaptionDraftBuffer(connectionID: connectionID, source: .merged, options: SubtitleOptions())
+    var bufferB = CaptionDraftBuffer(connectionID: connectionID, source: .merged, options: SubtitleOptions())
+    _ = bufferA.receive(decoded1.segments)
+    _ = bufferB.receive(decoded1.segments)
+    _ = try await storeA.updateConnection(completedReplaySession, mode: .merged, connection: runningConn1, segments: bufferA.segments)
+    try await storeA.flush(completedReplaySession)
+
+    _ = bufferA.receive(decodedEmpty.segments)
+    #expect(bufferA.segments.isEmpty)
+    #expect(chmod(root.path, 0o500) == 0)
+    var emptyFinalFlushFailed = false
+    do {
+        _ = try await storeA.updateConnection(completedReplaySession, mode: .merged, connection: completedConn, segments: bufferA.segments)
+    } catch {
+        emptyFinalFlushFailed = true
+    }
+    #expect(chmod(root.path, 0o700) == 0)
+    #expect(emptyFinalFlushFailed)
+
+    _ = bufferB.receive(decodedFullText.segments)
+    #expect(bufferB.segments.count == 1)
+    #expect(bufferB.segments[0].text == "第一句已定稿。第二句已定稿。")
+    _ = try await storeB.updateConnection(completedReplaySession, mode: .merged, connection: completedConn, segments: bufferB.segments)
+
+    try await storeA.flush(completedReplaySession)
+    let onDiskCompleted = try #require(try LiveCaptionStore(directory: root).readSnapshot(completedReplaySession))
+    #expect(onDiskCompleted.segments.count == 1)
+    #expect(onDiskCompleted.segments[0].text == "第一句已定稿。第二句已定稿。")
+    #expect(onDiskCompleted.connections.first(where: { $0.id == connectionID })?.state == "completed")
+    #expect(onDiskCompleted.complete)
+    let markdownCompleted = try TranscriptExportSnapshot(title: "空终帧重放全文", versions: [TranscriptExportVersion(live: onDiskCompleted)]).markdown(primary: "live")
+    #expect(markdownCompleted.components(separatedBy: "第二句已定稿。").count - 1 == 1)
+
+    // 2. Store C naturally throttles a running empty final frame (no I/O failure);
+    //    Store D writes the merged full-text final frame while running; Store C flushes and replays,
+    //    then Store D completes — the second sentence must still appear only once.
+    let throttledReplaySession = UUID().uuidString.lowercased()
+    let storeC = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeD = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+
+    var bufferC = CaptionDraftBuffer(connectionID: connectionID, source: .merged, options: SubtitleOptions())
+    var bufferD = CaptionDraftBuffer(connectionID: connectionID, source: .merged, options: SubtitleOptions())
+    _ = bufferC.receive(decoded1.segments)
+    _ = bufferD.receive(decoded1.segments)
+    _ = try await storeC.updateConnection(throttledReplaySession, mode: .merged, connection: runningConn1, segments: bufferC.segments)
+    try await storeC.flush(throttledReplaySession)
+
+    let writesBeforeEmpty = await storeC.mainJSONWriteCount
+    _ = bufferC.receive(decodedEmpty.segments)
+    #expect(bufferC.segments.isEmpty)
+    _ = try await storeC.updateConnection(throttledReplaySession, mode: .merged, connection: runningConnAdvanced, segments: bufferC.segments)
+    #expect(await storeC.mainJSONWriteCount == writesBeforeEmpty)
+
+    _ = bufferD.receive(decodedFullText.segments)
+    _ = try await storeD.updateConnection(throttledReplaySession, mode: .merged, connection: runningConnAdvanced, segments: bufferD.segments)
+
+    try await storeC.flush(throttledReplaySession)
+    let afterThrottledReplay = try #require(try LiveCaptionStore(directory: root).readSnapshot(throttledReplaySession))
+    #expect(afterThrottledReplay.segments.count == 1)
+    #expect(afterThrottledReplay.segments[0].text == "第一句已定稿。第二句已定稿。")
+
+    _ = try await storeD.updateConnection(throttledReplaySession, mode: .merged, connection: completedConn, segments: bufferD.segments)
+    let finalThrottled = try #require(try LiveCaptionStore(directory: root).readSnapshot(throttledReplaySession))
+    #expect(finalThrottled.segments.count == 1)
+    #expect(finalThrottled.segments[0].text == "第一句已定稿。第二句已定稿。")
+    #expect(finalThrottled.complete)
+    let markdownThrottled = try TranscriptExportSnapshot(title: "空终帧节流重放", versions: [TranscriptExportVersion(live: finalThrottled)]).markdown(primary: "live")
+    #expect(markdownThrottled.components(separatedBy: "第二句已定稿。").count - 1 == 1)
+}
+
+@Test func sameEndDraftRetractionSurvivesConcurrentRecordControlsFlushReplay() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-retract-controls-replay-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let seg1Final = LiveCaptionSegment(id: "conn-1:0", start: 0, end: 5, text: "第一句已定稿", final: true, source: .merged, connectionID: "conn-1", revision: 2)
+    let seg2DraftV1 = LiveCaptionSegment(id: "conn-1:1", start: 5, end: 11, text: "第二句草稿初版", final: false, source: .merged, connectionID: "conn-1", revision: 1)
+    let seg2DraftV2 = LiveCaptionSegment(id: "conn-1:1", start: 5, end: 11, text: "第二句草稿外部更新", final: false, source: .merged, connectionID: "conn-1", revision: 2)
+    let conn12 = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 12, complete: false, state: "running", provider: .doubao)
+
+    // 1. Store A retracts its own draft at identical connection.end = 12 (unflushed),
+    //    Store B writes only recordControls (mutating coverage/stat while disk segments stay unchanged);
+    //    flushing Store A must NOT resurrect the retracted draft while preserving Store B's coverage.
+    let controlsSession = UUID().uuidString.lowercased()
+    let storeA = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeB = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+
+    _ = try await storeA.updateConnection(controlsSession, mode: .merged, connection: conn12, segments: [seg1Final, seg2DraftV1])
+    try await storeA.flush(controlsSession)
+
+    let writesBeforeRetract = await storeA.mainJSONWriteCount
+    let afterLocalRetract = try await storeA.updateConnection(controlsSession, mode: .merged, connection: conn12, segments: [seg1Final])
+    #expect(afterLocalRetract.segments == [seg1Final])
+    #expect(await storeA.mainJSONWriteCount == writesBeforeRetract)
+
+    try await storeB.recordControls(controlsSession, at: 20, mode: .merged, options: SubtitleOptions(), newObserver: false, flushImmediately: true)
+    let diskBeforeFlush = try #require(try LiveCaptionStore(directory: root).readSnapshot(controlsSession))
+    #expect(diskBeforeFlush.segments == [seg1Final, seg2DraftV1])
+    #expect(diskBeforeFlush.coverage.first?.end == 20)
+
+    try await storeA.flush(controlsSession)
+    let onDiskAfterFlush = try #require(try LiveCaptionStore(directory: root).readSnapshot(controlsSession))
+    #expect(onDiskAfterFlush.segments == [seg1Final])
+    #expect(onDiskAfterFlush.coverage.first?.end == 20)
+
+    // 2. Safeguard: if Store B actually modifies the draft on disk (v1 -> v2) at same connection.end = 12
+    //    while Store A has an unflushed retraction, flushing Store A must preserve Store B's externally updated draft.
+    let externalEditSession = UUID().uuidString.lowercased()
+    let storeC = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeD = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+
+    _ = try await storeC.updateConnection(externalEditSession, mode: .merged, connection: conn12, segments: [seg1Final, seg2DraftV1])
+    try await storeC.flush(externalEditSession)
+
+    let writesBeforeRetractC = await storeC.mainJSONWriteCount
+    _ = try await storeC.updateConnection(externalEditSession, mode: .merged, connection: conn12, segments: [seg1Final])
+    #expect(await storeC.mainJSONWriteCount == writesBeforeRetractC)
+
+    _ = try await storeD.updateConnection(externalEditSession, mode: .merged, connection: conn12, segments: [seg1Final, seg2DraftV2])
+    try await storeD.flush(externalEditSession)
+
+    try await storeC.flush(externalEditSession)
+    let onDiskExternalEdit = try #require(try LiveCaptionStore(directory: root).readSnapshot(externalEditSession))
+    #expect(onDiskExternalEdit.segments == [seg1Final, seg2DraftV2])
+}
