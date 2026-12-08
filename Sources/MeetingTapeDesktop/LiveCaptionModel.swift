@@ -109,8 +109,9 @@ final class LiveCaptionModel: ObservableObject {
         if changed {
             retireCurrent(); segments = []; message = nil; acceptedRevision = 0; coverageAt = -1
         }
-        if changed || floor(value.elapsedSeconds) > floor(coverageAt) || [.completed, .failed].contains(value.state) {
-            recordControls(at: fromStart && changed ? 0 : value.elapsedSeconds, newObserver: changed && !fromStart)
+        let terminal = [.completed, .failed].contains(value.state)
+        if changed || floor(value.elapsedSeconds) > floor(coverageAt) || terminal {
+            recordControls(at: fromStart && changed ? 0 : value.elapsedSeconds, newObserver: changed && !fromStart, flushImmediately: terminal)
         }
         if [.completed, .failed].contains(value.state) {
             if let current, var job = jobs[current], job.sessionID == value.sessionID, !job.finishing {
@@ -178,7 +179,7 @@ final class LiveCaptionModel: ObservableObject {
     }
 
     private func reconfigure() {
-        if snapshot != nil { recordControls(at: now) }
+        if snapshot != nil { recordControls(at: now, flushImmediately: true) }
         if anyEnabled, active { start(at: now) }
         else { retireCurrent(); message = nil }
         onResize?()
@@ -215,6 +216,8 @@ final class LiveCaptionModel: ObservableObject {
             }
         }
         await displayWrites?.value
+        do { try await store.flushAll() }
+        catch { message = "实时字幕未保存：\(error.localizedDescription)"; saved = false }
         return saved
     }
 
@@ -225,16 +228,17 @@ final class LiveCaptionModel: ObservableObject {
         for job in pending { await job.value }
         try Task.checkCancellation()
         try await translationQueues[sessionID]?.drain()
+        try await store.flush(sessionID)
     }
 
-    private func recordControls(at offset: Double, newObserver: Bool = false) {
+    private func recordControls(at offset: Double, newObserver: Bool = false, flushImmediately: Bool = false) {
         guard let snapshot else { return }
         let previous = controls, store = self.store, options = self.options
         let mode = snapshot.recognitionMode ?? .merged
         coverageAt = offset
         controls = Task { [weak self] in
             await previous?.value
-            do { try await store.recordControls(snapshot.sessionID, at: offset, mode: mode, options: options, newObserver: newObserver) }
+            do { try await store.recordControls(snapshot.sessionID, at: offset, mode: mode, options: options, newObserver: newObserver, flushImmediately: flushImmediately) }
             catch { self?.message = "字幕覆盖记录未保存：\(error.localizedDescription)" }
         }
     }

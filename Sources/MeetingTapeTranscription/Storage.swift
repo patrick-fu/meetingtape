@@ -107,7 +107,7 @@ public struct TranscriptionStore: Sendable {
     static func resultPrefix(_ model: TranscriptModel, source: TranscriptSource) -> String {
         source == .merged ? model.rawValue : model.rawValue + "." + source.rawValue
     }
-    func resultPath(_ task: String, model: TranscriptModel, source: TranscriptSource, partial: Bool = false) throws -> URL {
+    public func resultPath(_ task: String, model: TranscriptModel, source: TranscriptSource, partial: Bool = false) throws -> URL {
         try taskDirectory(task).appendingPathComponent(Self.resultPrefix(model, source: source) + (partial ? ".partial.json" : ".json"))
     }
     public func write<T: Encodable>(_ value: T, to path: URL) throws {
@@ -132,5 +132,15 @@ public struct TranscriptionStore: Sendable {
         guard FileManager.default.fileExists(atPath: path.appendingPathComponent("session.lock").path) else { return false }
         if let lock = try? TranscriptionLock(path.appendingPathComponent("session.lock"), shared: true) { withExtendedLifetime(lock) {}; return false }
         return true
+    }
+}
+
+public enum TranscriptionHelper {
+    public static func executableURL() -> URL? {
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/meetingtape")
+        if FileManager.default.isExecutableFile(atPath: helper.path) {
+            return helper
+        }
+        return Bundle.main.executableURL
     }
 }

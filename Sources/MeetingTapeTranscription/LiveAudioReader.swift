@@ -4,7 +4,7 @@ import Foundation
 import MeetingTapeCore
 
 final class LiveAudioReader {
-    private struct Span: Decodable {
+    private struct Span: Decodable, Equatable {
         var startFrame: Int64
         var frameCount: Int64
     }
@@ -18,6 +18,12 @@ final class LiveAudioReader {
         var spans: [Span]
         var snapshot: SessionSnapshot
     }
+    private struct ManifestSignature: Equatable {
+        var mtimeSeconds: Int64
+        var mtimeNanoseconds: Int64
+        var size: Int64
+        var inode: UInt64
+    }
 
     let sessionID: String
     private let source: TranscriptSource
@@ -25,6 +31,12 @@ final class LiveAudioReader {
     private let maximumBacklogFrames: Int64?
     private var descriptor: Int32 = -1
     private var finalFile: AVAudioFile?
+    private var cachedSignature: ManifestSignature?
+    private var cachedManifest: Manifest?
+    private var validatedSpanOffsets: [Int64] = []
+    private var nextSpanIndex = 0
+    private(set) var manifestDecodeCount = 0
+    private(set) var validatedSpanChecks = 0
     private(set) var cursor: Int64
     private(set) var committedFrame: Int64 = 0
     private(set) var available = true
@@ -41,32 +53,107 @@ final class LiveAudioReader {
 
     deinit { if descriptor >= 0 { close(descriptor) } }
 
+    private func clearManifestCache() {
+        cachedSignature = nil
+        cachedManifest = nil
+        validatedSpanOffsets.removeAll(keepingCapacity: true)
+        nextSpanIndex = 0
+    }
+
     func readCommitted() throws -> [Float]? {
         let path = directory.appendingPathComponent("manifest.json")
-        guard FileManager.default.fileExists(atPath: path.path) else { available = false; return nil }
-        let data: Data
-        do { data = try Data(contentsOf: path) }
-        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
-            available = false; return nil
-        }
-        guard data.count <= 8 * 1_048_576 else { throw TranscriptionFailure("录音时间轴过大，实时字幕已停止。") }
-        let value = try JSONDecoder().decode(Manifest.self, from: data)
-        guard value.version == 1, value.sampleRate == 48000, value.channels == 2, value.audioFile == "audio.caf",
-              value.snapshot.sessionID == sessionID, value.audioFrames >= 0,
-              value.timelineFrames >= committedFrame, value.timelineFrames <= 48_000 * 3600 * 24,
-              value.spans.count <= 100_000 else { throw TranscriptionFailure("录音时间轴不兼容，实时字幕已停止。") }
-        var previous: Int64 = 0, total: Int64 = 0
-        for span in value.spans {
-            guard span.startFrame >= previous, span.frameCount > 0,
-                  span.startFrame <= value.timelineFrames, span.frameCount <= value.timelineFrames - span.startFrame,
-                  total <= value.audioFrames, span.frameCount <= value.audioFrames - total else {
-                throw TranscriptionFailure("录音片段时间轴无效，实时字幕已停止。")
+        var manifestInfo = stat()
+        guard stat(path.path, &manifestInfo) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR {
+                available = false
+                clearManifestCache()
+                return nil
             }
-            previous = span.startFrame + span.frameCount; total += span.frameCount
+            available = false
+            return nil
         }
-        guard total == value.audioFrames else { throw TranscriptionFailure("录音片段长度不匹配，实时字幕已停止。") }
-        available = true; committedFrame = value.timelineFrames; state = value.snapshot.state
-        guard cursor < committedFrame else { return nil }
+        let signature = ManifestSignature(
+            mtimeSeconds: Int64(manifestInfo.st_mtimespec.tv_sec),
+            mtimeNanoseconds: Int64(manifestInfo.st_mtimespec.tv_nsec),
+            size: Int64(manifestInfo.st_size),
+            inode: UInt64(manifestInfo.st_ino)
+        )
+
+        let value: Manifest
+        if signature == cachedSignature, let cached = cachedManifest {
+            guard cursor < committedFrame else { return nil }
+            value = cached
+        } else {
+            guard manifestInfo.st_size <= 8 * 1_048_576 else { throw TranscriptionFailure("录音时间轴过大，实时字幕已停止。") }
+            let data: Data
+            do { data = try Data(contentsOf: path) }
+            catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                available = false
+                clearManifestCache()
+                return nil
+            }
+            guard data.count <= 8 * 1_048_576 else { throw TranscriptionFailure("录音时间轴过大，实时字幕已停止。") }
+            let decoded = try JSONDecoder().decode(Manifest.self, from: data)
+            manifestDecodeCount += 1
+            guard decoded.version == 1, decoded.sampleRate == 48000, decoded.channels == 2, decoded.audioFile == "audio.caf",
+                  decoded.snapshot.sessionID == sessionID, decoded.audioFrames >= 0,
+                  decoded.timelineFrames >= committedFrame, decoded.timelineFrames <= 48_000 * 3600 * 24,
+                  decoded.spans.count <= 100_000 else { throw TranscriptionFailure("录音时间轴不兼容，实时字幕已停止。") }
+
+            // Incremental validation: frozen spans 0..<prefixCount do not change as new checkpoints arrive;
+            // only re-validate the last previously-seen span (which may coalesce/extend) and any newly appended spans.
+            let previousSpans = cachedManifest?.spans ?? []
+            let stablePrefix = max(0, previousSpans.count - 1)
+            let canReusePrefix = stablePrefix > 0
+                && decoded.spans.count >= stablePrefix
+                && validatedSpanOffsets.count >= stablePrefix
+                && decoded.spans[0] == previousSpans[0]
+                && decoded.spans[stablePrefix - 1] == previousSpans[stablePrefix - 1]
+
+            let startIndex: Int
+            var previousEnd: Int64
+            var total: Int64
+            if canReusePrefix {
+                startIndex = stablePrefix
+                let lastStable = previousSpans[stablePrefix - 1]
+                previousEnd = lastStable.startFrame + lastStable.frameCount
+                total = validatedSpanOffsets[stablePrefix - 1] + lastStable.frameCount
+                if validatedSpanOffsets.count > stablePrefix {
+                    validatedSpanOffsets.removeSubrange(stablePrefix..<validatedSpanOffsets.count)
+                }
+            } else {
+                startIndex = 0
+                previousEnd = 0
+                total = 0
+                validatedSpanOffsets.removeAll(keepingCapacity: true)
+                nextSpanIndex = 0
+            }
+            if validatedSpanOffsets.capacity < decoded.spans.count {
+                validatedSpanOffsets.reserveCapacity(decoded.spans.count)
+            }
+            for index in startIndex..<decoded.spans.count {
+                let span = decoded.spans[index]
+                validatedSpanChecks += 1
+                guard span.startFrame >= previousEnd, span.frameCount > 0,
+                      span.startFrame <= decoded.timelineFrames, span.frameCount <= decoded.timelineFrames - span.startFrame,
+                      total <= decoded.audioFrames, span.frameCount <= decoded.audioFrames - total else {
+                    throw TranscriptionFailure("录音片段时间轴无效，实时字幕已停止。")
+                }
+                validatedSpanOffsets.append(total)
+                previousEnd = span.startFrame + span.frameCount
+                total += span.frameCount
+            }
+            guard total == decoded.audioFrames else { throw TranscriptionFailure("录音片段长度不匹配，实时字幕已停止。") }
+
+            cachedSignature = signature
+            cachedManifest = decoded
+            available = true
+            committedFrame = decoded.timelineFrames
+            state = decoded.snapshot.state
+            guard cursor < committedFrame else { return nil }
+            value = decoded
+        }
+
         if let maximumBacklogFrames, committedFrame - cursor > maximumBacklogFrames { throw TranscriptionFailure("字幕连接过慢，录音继续。请重新连接字幕。") }
         if descriptor < 0 {
             descriptor = open(directory.appendingPathComponent("audio.caf").path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
@@ -78,11 +165,17 @@ final class LiveAudioReader {
               info.st_size >= 68 + value.audioFrames * 8 else { throw TranscriptionFailure("已提交音频长度不足，实时字幕已停止。") }
         let end = min(cursor + 9600, committedFrame)
         var samples = [Float](repeating: 0, count: Int(end - cursor))
-        var offset: Int64 = 0
-        for span in value.spans {
+        while nextSpanIndex < value.spans.count,
+              value.spans[nextSpanIndex].startFrame + value.spans[nextSpanIndex].frameCount <= cursor {
+            nextSpanIndex += 1
+        }
+        var spanIndex = nextSpanIndex
+        while spanIndex < value.spans.count {
+            let span = value.spans[spanIndex]
             let beginning = max(cursor, span.startFrame)
             let finish = min(end, span.startFrame + span.frameCount)
             if beginning < finish {
+                let offset = validatedSpanOffsets[spanIndex]
                 let count = Int(finish - beginning)
                 let bytes = try read(offset: 68 + (offset + beginning - span.startFrame) * 8, count: count * 8)
                 try bytes.withUnsafeBytes { raw in
@@ -94,8 +187,8 @@ final class LiveAudioReader {
                     }
                 }
             }
-            offset += span.frameCount
             if span.startFrame + span.frameCount >= end { break }
+            spanIndex += 1
         }
         cursor = end
         return samples

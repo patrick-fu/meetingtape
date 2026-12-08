@@ -1,0 +1,380 @@
+import Darwin
+import Foundation
+import Testing
+@testable import MeetingTapeCore
+@testable import MeetingTapeTranscription
+
+private func posixPermissions(of url: URL) throws -> Int {
+    let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+    return (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+}
+
+@Test func legacyV3InlineArchiveCompatibilityAndMigration() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-v3-compat-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    var legacy = LiveCaptionArchive(sessionID: sessionID)
+    legacy.schemaVersion = 3
+    legacy.segments = [
+        LiveCaptionSegment(id: "seg-1", start: 0, end: 5, text: "旧版内联归档句子", final: true, source: .system, connectionID: "conn-1", revision: 2)
+    ]
+    legacy.connections = [
+        CaptionConnection(id: "conn-1", source: .system, start: 0, end: 5, complete: false, state: "running", provider: .senseVoice)
+    ]
+    legacy.recognitionObservations = [
+        CaptionRecognitionObservation(id: "seg-1:1", producerID: CaptionObservationClock.producerID, connectionID: "conn-1", segmentID: "seg-1", revision: 1, source: .system, provider: .senseVoice, first: true, final: false, start: 0, end: 2, audioReadUptime: 100.0, receivedUptime: 100.8, receivedAt: Date(), displayedUptime: 101.0, displayedAt: Date()),
+        CaptionRecognitionObservation(id: "seg-1:2", producerID: CaptionObservationClock.producerID, connectionID: "conn-1", segmentID: "seg-1", revision: 2, source: .system, provider: .senseVoice, first: false, final: true, start: 0, end: 5, audioReadUptime: 104.0, receivedUptime: 105.0, receivedAt: Date()),
+        CaptionRecognitionObservation(id: "other-proc:1", producerID: "previous-process", connectionID: "conn-0", segmentID: "seg-0", revision: 1, source: .microphone, provider: .doubao, first: true, final: true, start: 0, end: 1, audioReadUptime: 50.0, receivedUptime: 51.0, receivedAt: Date())
+    ]
+
+    // Write raw legacy v3 JSON directly to disk (with inline recognitionObservations and NO .observations.jsonl).
+    let mainPath = root.appendingPathComponent(sessionID + ".json")
+    let sidecarPath = root.appendingPathComponent(sessionID + ".observations.jsonl")
+    try JSONEncoder().encode(legacy).write(to: mainPath, options: .atomic)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mainPath.path)
+    #expect(!FileManager.default.fileExists(atPath: sidecarPath.path))
+
+    // 1. Fresh readSnapshot reads all legacy inline observations cleanly.
+    let readerStore = LiveCaptionStore(directory: root)
+    let loadedLegacy = try #require(try readerStore.readSnapshot(sessionID))
+    #expect(loadedLegacy.recognitionObservations.count == 3)
+
+    // 2. acknowledgeDisplay appends only to sidecar without rewriting main JSON.
+    let store = LiveCaptionStore(directory: root)
+    #expect(try await store.acknowledgeDisplay(sessionID, segmentID: "seg-1", revision: 2, original: true, translation: false, at: Date(), uptime: 105.5))
+    #expect(await store.mainJSONWriteCount == 0)
+    #expect(FileManager.default.fileExists(atPath: sidecarPath.path))
+    #expect(try posixPermissions(of: sidecarPath) == 0o600)
+
+    // Fresh readSnapshot merges inline v3 observations + sidecar display ack.
+    let mergedAfterAck = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    let statsAfterAck = CaptionRunStatistics(archive: mergedAfterAck)
+    let senseVoice = try #require(statsAfterAck.recognitionGroups.first { $0.provider == .senseVoice })
+    #expect(senseVoice.firstDisplaySeconds.n == 1 && abs((senseVoice.firstDisplaySeconds.p50 ?? 0) - 1.0) < 0.001)
+    #expect(senseVoice.finalDisplaySeconds.n == 1 && abs((senseVoice.finalDisplaySeconds.p95 ?? 0) - 1.5) < 0.001)
+
+    // 3. Subsequent final updateConnection migrates inline observations to sidecar and strips them from main JSON.
+    let nextSegment = LiveCaptionSegment(id: "seg-2", start: 5, end: 9, text: "新版本追加的定稿句子", final: true, source: .system, connectionID: "conn-1", revision: 1)
+    let nextObs = CaptionRecognitionObservation(id: "seg-2:1", producerID: CaptionObservationClock.producerID, connectionID: "conn-1", segmentID: "seg-2", revision: 1, source: .system, provider: .senseVoice, first: true, final: true, start: 5, end: 9, audioReadUptime: 109.0, receivedUptime: 109.5, receivedAt: Date())
+    var conn = legacy.connections[0]; conn.end = 9
+    _ = try await store.updateConnection(sessionID, mode: .merged, connection: conn, segments: legacy.segments + [nextSegment], observations: [nextObs])
+
+    // Main JSON on disk no longer embeds recognitionObservations.
+    let rawDiskMain = try JSONDecoder().decode(LiveCaptionArchive.self, from: Data(contentsOf: mainPath))
+    #expect(rawDiskMain.recognitionObservations.isEmpty)
+    #expect(rawDiskMain.segments.count == 2)
+
+    // Fresh readSnapshot preserves all 4 observations (3 legacy + 1 new) with original display acks and zero duplicates.
+    let reloaded = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(reloaded.recognitionObservations.count == 4)
+    #expect(Set(reloaded.recognitionObservations.map(\.id)).count == 4)
+    #expect(reloaded.recognitionObservations.first { $0.id == "seg-1:2" }?.displayedUptime == 105.5)
+    #expect(reloaded.recognitionObservations.first { $0.id == "seg-1:1" }?.displayedUptime == 101.0)
+}
+
+@Test func sidecarJSONLTailTruncationToleranceAndRecovery() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-jsonl-trunc-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let store = LiveCaptionStore(directory: root)
+    let conn = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 5, complete: false, state: "running", provider: .doubao)
+    let seg1 = LiveCaptionSegment(id: "s1", start: 0, end: 3, text: "第一句", final: true, connectionID: "conn-1", revision: 1)
+    let obs1 = CaptionRecognitionObservation(id: "s1:1", producerID: CaptionObservationClock.producerID, connectionID: "conn-1", segmentID: "s1", revision: 1, source: .merged, provider: .doubao, first: true, final: true, start: 0, end: 3, audioReadUptime: 10.0, receivedUptime: 10.5, receivedAt: Date())
+    _ = try await store.updateConnection(sessionID, mode: .merged, connection: conn, segments: [seg1], observations: [obs1])
+    #expect(try await store.acknowledgeDisplay(sessionID, segmentID: "s1", revision: 1, original: true, translation: false, at: Date(), uptime: 10.7))
+
+    // Append a crash-truncated partial JSON tail (no trailing newline).
+    let sidecarPath = root.appendingPathComponent(sessionID + ".observations.jsonl")
+    var corrupted = try Data(contentsOf: sidecarPath)
+    corrupted.append(Data("{\"kind\":\"obs\",\"observation\":{\"id\":\"s2:1\",\"producerID\":\"partial-crash".utf8))
+    try corrupted.write(to: sidecarPath, options: .atomic)
+
+    // Fresh store tolerates truncated tail without throwing and keeps prior obs + ack.
+    let recovered = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(recovered.recognitionObservations.count == 1)
+    #expect(recovered.recognitionObservations[0].displayedUptime == 10.7)
+
+    // A new store instance loading & appending cleanly truncates the corrupt tail and writes valid next records.
+    let resumedStore = LiveCaptionStore(directory: root)
+    let seg2 = LiveCaptionSegment(id: "s2", start: 3, end: 6, text: "恢复后的第二句", final: true, connectionID: "conn-1", revision: 1)
+    let obs2 = CaptionRecognitionObservation(id: "s2:1", producerID: CaptionObservationClock.producerID, connectionID: "conn-1", segmentID: "s2", revision: 1, source: .merged, provider: .doubao, first: true, final: true, start: 3, end: 6, audioReadUptime: 13.0, receivedUptime: 13.4, receivedAt: Date())
+    _ = try await resumedStore.updateConnection(sessionID, mode: .merged, connection: conn, segments: [seg1, seg2], observations: [obs2])
+
+    let afterAppend = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(afterAppend.recognitionObservations.map(\.id) == ["s1:1", "s2:1"])
+    #expect(afterAppend.recognitionObservations[0].displayedUptime == 10.7)
+
+    // Also tolerate truncated tail that ends with a newline.
+    var corruptedWithNewline = try Data(contentsOf: sidecarPath)
+    corruptedWithNewline.append(Data("{\"kind\":\"ack\",\"segmentID\":\"s2\"\n".utf8))
+    try corruptedWithNewline.write(to: sidecarPath, options: .atomic)
+    let afterNewlineTrunc = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(afterNewlineTrunc.recognitionObservations.count == 2)
+}
+
+@Test func dirtyBufferThrottlingExplicitFlushAndPermissions() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-dirty-flush-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let store = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    var options = SubtitleOptions()
+    options.transcription = true
+    options.translation = false
+
+    // Initial recordControls persists immediately.
+    try await store.recordControls(sessionID, at: 0, mode: .merged, options: options)
+    #expect(await store.mainJSONWriteCount == 1)
+    #expect(try posixPermissions(of: root) == 0o700)
+    #expect(try posixPermissions(of: root.appendingPathComponent(sessionID + ".json")) == 0o600)
+
+    // Pure time-advance recordControls is coalesced (zero immediate main JSON writes).
+    for second in 1...10 {
+        try await store.recordControls(sessionID, at: Double(second), mode: .merged, options: options)
+    }
+    #expect(await store.mainJSONWriteCount == 1)
+
+    // Initial connection flushes once; subsequent draft revisions do not flush immediately.
+    let conn = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 10, complete: false, state: "running", provider: .doubao)
+    for rev in 1...15 {
+        let draft = LiveCaptionSegment(id: "draft-1", start: 0, end: Double(rev), text: "草稿修订 \(rev)", final: false, connectionID: "conn-1", revision: rev)
+        let obs = CaptionRecognitionObservation(id: "draft-1:\(rev)", producerID: CaptionObservationClock.producerID, connectionID: "conn-1", segmentID: "draft-1", revision: rev, source: .merged, provider: .doubao, first: rev == 1, final: false, start: 0, end: Double(rev), audioReadUptime: Double(rev), receivedUptime: Double(rev) + 0.2, receivedAt: Date())
+        _ = try await store.updateConnection(sessionID, mode: .merged, connection: conn, segments: [draft], observations: [obs])
+    }
+    // 1 initial recordControls + 1 initial connection = 2 writes (14 draft updates coalesced).
+    #expect(await store.mainJSONWriteCount == 2)
+    #expect(try posixPermissions(of: root.appendingPathComponent(sessionID + ".observations.jsonl")) == 0o600)
+
+    // Disk snapshot does not yet contain draft rev 15, while in-memory load does.
+    let onDiskBeforeFlush = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(onDiskBeforeFlush.segments.first?.revision == 1)
+    #expect(try await store.load(sessionID)?.segments.first?.revision == 15)
+
+    // Explicit flush persists dirty buffer atomically.
+    try await store.flush(sessionID)
+    #expect(await store.mainJSONWriteCount == 3)
+    let onDiskAfterFlush = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(onDiskAfterFlush.segments.first?.revision == 15)
+    #expect(onDiskAfterFlush.coverage.first?.end == 10)
+    #expect(onDiskAfterFlush.recognitionObservations.count == 15)
+
+    // Finalizing a segment flushes immediately.
+    let finalized = LiveCaptionSegment(id: "draft-1", start: 0, end: 16, text: "已定稿句子", final: true, connectionID: "conn-1", revision: 16)
+    _ = try await store.updateConnection(sessionID, mode: .merged, connection: conn, segments: [finalized])
+    #expect(await store.mainJSONWriteCount == 4)
+    #expect(try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID)).segments.first?.final == true)
+
+    // Toggling user option in recordControls flushes immediately.
+    options.translation = true
+    try await store.recordControls(sessionID, at: 17, mode: .merged, options: options)
+    #expect(await store.mainJSONWriteCount == 5)
+}
+
+@Test func liveAudioReaderSkipsUnchangedManifestAndValidatesSpansIncrementally() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-reader-cache-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    var snapshot = SessionSnapshot(recoveryPath: root.path)
+    snapshot.state = .recording
+    let writer = try RecoveryStore(directory: root, keepRaw: false, snapshot: snapshot)
+
+    // Write 5 separate spans with silence gaps between them.
+    for span in 0..<5 {
+        let startFrame = Int64(span * 1000)
+        try writer.append(stereo: Array(repeating: Float(0.1 * Double(span + 1)), count: 400), rawMicrophone: nil, at: startFrame)
+    }
+    snapshot.elapsedSeconds = 5000.0 / 48000.0
+    snapshot.committedSeconds = snapshot.elapsedSeconds
+    try writer.checkpoint(snapshot)
+
+    let reader = LiveAudioReader(snapshot: snapshot, startFrame: 0)
+    let chunk1 = try #require(try reader.readCommitted())
+    #expect(chunk1.count == 5000)
+    #expect(reader.manifestDecodeCount == 1)
+    #expect(reader.validatedSpanChecks == 5)
+
+    // Calling readCommitted() repeatedly while manifest.json is unchanged performs 0 extra decodes.
+    for _ in 0..<10 {
+        #expect(try reader.readCommitted() == nil)
+    }
+    #expect(reader.manifestDecodeCount == 1)
+    #expect(reader.validatedSpanChecks == 5)
+
+    // Appending a 6th span only validates the previous last span + the new span (2 checks instead of 6).
+    try writer.append(stereo: Array(repeating: Float(0.7), count: 400), rawMicrophone: nil, at: 6000)
+    snapshot.elapsedSeconds = 6200.0 / 48000.0
+    snapshot.committedSeconds = snapshot.elapsedSeconds
+    try writer.checkpoint(snapshot)
+
+    let chunk2 = try #require(try reader.readCommitted())
+    #expect(chunk2.count == 1200)
+    #expect(reader.manifestDecodeCount == 2)
+    #expect(reader.validatedSpanChecks == 7) // 5 initial + 2 incremental (span index 4 and 5)
+}
+
+@Test func twoHourEquivalentLiveCaptionBenchmark() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-2h-benchmark-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let store = LiveCaptionStore(directory: root, flushInterval: .seconds(3))
+    var options = SubtitleOptions()
+    options.transcription = true
+    options.translation = false
+
+    let totalSegments = 375
+    let totalRevisions = 25_000
+    let totalObservations = 9_000
+    let totalControlTicks = 7_200
+
+    let connectionID = UUID().uuidString.lowercased()
+    var connection = CaptionConnection(id: connectionID, source: .system, start: 0, end: 0, complete: false, state: "running", provider: .doubao)
+    var segments: [LiveCaptionSegment] = []
+    segments.reserveCapacity(totalSegments)
+
+    try await store.recordControls(sessionID, at: 0, mode: .separate, options: options)
+
+    // Distribute 25,000 revisions across 375 segments (~66-67 revisions each) and 9,000 observations (~24 each).
+    let baseRevsPerSegment = totalRevisions / totalSegments
+    let extraRevSegments = totalRevisions % totalSegments
+    let baseObsPerSegment = totalObservations / totalSegments
+    let extraObsSegments = totalObservations % totalSegments
+
+    var latenciesNs: [UInt64] = []
+    latenciesNs.reserveCapacity(totalRevisions)
+    var controlTick = 0
+    var revisionsDone = 0
+    var observationsDone = 0
+    var acknowledgementsDone = 0
+    let clock = ContinuousClock()
+    let baseDate = Date()
+
+    for segIndex in 0..<totalSegments {
+        let revCount = baseRevsPerSegment + (segIndex < extraRevSegments ? 1 : 0)
+        let obsTarget = baseObsPerSegment + (segIndex < extraObsSegments ? 1 : 0)
+        let segID = String(format: "seg-%04d", segIndex)
+        let segStart = Double(segIndex) * 19.2
+        let segmentSentence = "这是两小时会议实时字幕基准测试第\(segIndex + 1)句正文内容，用于验证主归档体积、累计写盘字节与延迟表现。"
+
+        segments.append(LiveCaptionSegment(id: segID, start: segStart, end: segStart + 0.5, text: "", final: false, source: .system, connectionID: connectionID, revision: 0))
+
+        // Select obsTarget distinct revision indices (always including first = 1 and final = revCount).
+        var obsRevisions: Set<Int> = [1, revCount]
+        if obsTarget > 2 {
+            let step = Double(revCount - 2) / Double(obsTarget - 2)
+            for k in 0..<(obsTarget - 2) {
+                let candidate = min(revCount - 1, max(2, Int((Double(k) * step).rounded()) + 2))
+                obsRevisions.insert(candidate)
+            }
+            var fill = 2
+            while obsRevisions.count < obsTarget && fill < revCount {
+                obsRevisions.insert(fill)
+                fill += 1
+            }
+        }
+
+        for rev in 1...revCount {
+            revisionsDone += 1
+            let progress = Double(rev) / Double(revCount)
+            let segEnd = segStart + 19.0 * progress
+            let isFinal = (rev == revCount)
+            let prefixCount = max(1, Int(Double(segmentSentence.count) * progress))
+            let text = isFinal ? segmentSentence : String(segmentSentence.prefix(prefixCount))
+
+            segments[segIndex].end = segEnd
+            segments[segIndex].text = text
+            segments[segIndex].final = isFinal
+            segments[segIndex].revision = rev
+            connection.end = segEnd
+
+            var batchObs: [CaptionRecognitionObservation] = []
+            if obsRevisions.contains(rev) {
+                observationsDone += 1
+                let uptime = 1000.0 + segEnd
+                batchObs.append(CaptionRecognitionObservation(
+                    id: "\(segID):\(rev)",
+                    producerID: CaptionObservationClock.producerID,
+                    connectionID: connectionID,
+                    segmentID: segID,
+                    revision: rev,
+                    source: .system,
+                    provider: .doubao,
+                    first: rev == 1,
+                    final: isFinal,
+                    start: segStart,
+                    end: segEnd,
+                    audioReadUptime: uptime - 0.35,
+                    receivedUptime: uptime,
+                    receivedAt: baseDate.addingTimeInterval(segEnd)
+                ))
+            }
+
+            let t0 = clock.now
+            _ = try await store.updateConnection(sessionID, mode: .separate, connection: connection, segments: segments, observations: batchObs)
+            let dt = t0.duration(to: clock.now)
+            let ns = UInt64(dt.components.seconds) * 1_000_000_000 + UInt64(dt.components.attoseconds / 1_000_000_000)
+            latenciesNs.append(ns)
+
+            if !batchObs.isEmpty {
+                let ackUptime = batchObs[0].receivedUptime + 0.04
+                let acked = try await store.acknowledgeDisplay(sessionID, segmentID: segID, revision: rev, original: true, translation: false, at: baseDate.addingTimeInterval(segEnd + 0.04), uptime: ackUptime)
+                if acked { acknowledgementsDone += 1 }
+            }
+
+            // Interleave 1 Hz recordControls ticks up to 7,200.
+            let targetTick = min(totalControlTicks, Int((Double(revisionsDone) / Double(totalRevisions)) * Double(totalControlTicks)))
+            while controlTick < targetTick {
+                controlTick += 1
+                try await store.recordControls(sessionID, at: Double(controlTick), mode: .separate, options: options)
+            }
+        }
+    }
+
+    connection.state = "completed"
+    connection.complete = true
+    _ = try await store.updateConnection(sessionID, mode: .separate, connection: connection, segments: segments)
+    try await store.flush(sessionID)
+
+    latenciesNs.sort()
+    let p50Ms = Double(latenciesNs[Int(ceil(Double(latenciesNs.count) * 0.50)) - 1]) / 1_000_000.0
+    let p95Ms = Double(latenciesNs[Int(ceil(Double(latenciesNs.count) * 0.95)) - 1]) / 1_000_000.0
+    let p99Ms = Double(latenciesNs[Int(ceil(Double(latenciesNs.count) * 0.99)) - 1]) / 1_000_000.0
+
+    let bytesWritten = await store.persistedBytesWritten
+    let mainWrites = await store.mainJSONWriteCount
+    let sidecarAppends = await store.sidecarAppendCount
+
+    let mainURL = root.appendingPathComponent(sessionID + ".json")
+    let sidecarURL = root.appendingPathComponent(sessionID + ".observations.jsonl")
+    let mainSize = (try FileManager.default.attributesOfItem(atPath: mainURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+    let sidecarSize = (try FileManager.default.attributesOfItem(atPath: sidecarURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+
+    print(String(format: "[BENCHMARK_2H] segments=%d revisions=%d observations=%d controls=%d acks=%d bytesWritten=%lld (%.2f MB) mainJSON=%lld bytes (%.1f KB) sidecar=%lld bytes (%.2f MB) mainWrites=%d sidecarAppends=%d updateConnection_p50=%.4fms p95=%.4fms p99=%.4fms",
+                 totalSegments, revisionsDone, observationsDone, controlTick, acknowledgementsDone,
+                 bytesWritten, Double(bytesWritten) / 1_048_576.0,
+                 mainSize, Double(mainSize) / 1024.0,
+                 sidecarSize, Double(sidecarSize) / 1_048_576.0,
+                 mainWrites, sidecarAppends, p50Ms, p95Ms, p99Ms))
+
+    #expect(revisionsDone == totalRevisions)
+    #expect(observationsDone == totalObservations)
+    #expect(acknowledgementsDone == totalObservations)
+    #expect(controlTick == totalControlTicks)
+    #expect(bytesWritten <= 100 * 1_048_576)
+    #expect(mainSize > 0 && mainSize <= 250 * 1024)
+    #expect(p95Ms < 1.0)
+
+    // Verify full reload and statistics integrity from disk.
+    let reloaded = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(reloaded.segments.count == totalSegments)
+    #expect(reloaded.recognitionObservations.count == totalObservations)
+    let stats = CaptionRunStatistics(archive: reloaded)
+    let group = try #require(stats.recognitionGroups.first { $0.provider == .doubao && $0.source == .system })
+    #expect(group.firstDisplaySeconds.n == totalSegments)
+    #expect(group.finalDisplaySeconds.n == totalSegments)
+    #expect(group.presentationSeconds.n == totalObservations)
+}

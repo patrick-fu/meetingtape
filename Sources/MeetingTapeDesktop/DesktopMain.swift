@@ -23,6 +23,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
     private var recordMenuItem: NSMenuItem!
     private var panelMenuItem: NSMenuItem!
     private var terminationPending = false
+    private var lastWindowState: WindowSyncState?
     private lazy var updater = AppUpdater(model: model)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -96,16 +97,40 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateWindows() {
-        updater.updateState()
-        recordingPanel.resize(expanded: model.panelExpanded, compactHeight: model.liveCaptions.compactHeight)
-        recordingPanel.setPinned(model.panelPinned)
-        if model.panelVisible {
-            if !recordingPanel.isVisible { recordingPanel.orderFrontRegardless() }
-        } else { recordingPanel.orderOut(nil) }
-        statusItem.button?.title = model.active ? " " + recordingTime(model.snapshot?.elapsedSeconds ?? 0) : ""
-        recordMenuItem.title = model.active ? "停止录音" : "开始录音"
-        recordMenuItem.isEnabled = model.active ? model.canStop : model.canStart
-        panelMenuItem.isEnabled = model.panelVisible
+        let next = WindowSyncState.capture(from: model)
+        let previous = lastWindowState
+        let panelVisibilityMismatch = next.panelVisible != recordingPanel.isVisible
+        guard next != previous || panelVisibilityMismatch else { return }
+
+        if previous == nil || previous?.updateBusy != next.updateBusy {
+            updater.updateState()
+        }
+        if previous == nil || previous?.panelExpanded != next.panelExpanded || previous?.compactHeight != next.compactHeight {
+            recordingPanel.resize(expanded: next.panelExpanded, compactHeight: next.compactHeight)
+        }
+        if previous == nil || previous?.panelPinned != next.panelPinned {
+            recordingPanel.setPinned(next.panelPinned)
+        }
+        if previous == nil || previous?.panelVisible != next.panelVisible || panelVisibilityMismatch {
+            if next.panelVisible {
+                if !recordingPanel.isVisible { recordingPanel.orderFrontRegardless() }
+            } else if recordingPanel.isVisible {
+                recordingPanel.orderOut(nil)
+            }
+        }
+        if previous == nil || previous?.statusTitle != next.statusTitle {
+            statusItem.button?.title = next.statusTitle
+        }
+        if previous == nil || previous?.recordMenuTitle != next.recordMenuTitle {
+            recordMenuItem.title = next.recordMenuTitle
+        }
+        if previous == nil || previous?.recordMenuEnabled != next.recordMenuEnabled {
+            recordMenuItem.isEnabled = next.recordMenuEnabled
+        }
+        if previous == nil || previous?.panelMenuEnabled != next.panelMenuEnabled {
+            panelMenuItem.isEnabled = next.panelMenuEnabled
+        }
+        lastWindowState = next
     }
 
     @objc private func toggleRecording() {
@@ -199,5 +224,32 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         windows.addItem(withTitle: "最小化", action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
         let windowRoot = NSMenuItem(); windowRoot.submenu = windows; main.addItem(windowRoot)
         NSApp.mainMenu = main; NSApp.windowsMenu = windows
+    }
+}
+
+struct WindowSyncState: Equatable {
+    var updateBusy: Bool
+    var panelExpanded: Bool
+    var compactHeight: CGFloat
+    var panelPinned: Bool
+    var panelVisible: Bool
+    var statusTitle: String
+    var recordMenuTitle: String
+    var recordMenuEnabled: Bool
+    var panelMenuEnabled: Bool
+
+    @MainActor
+    static func capture(from model: AppModel) -> WindowSyncState {
+        WindowSyncState(
+            updateBusy: model.updateBusy,
+            panelExpanded: model.panelExpanded,
+            compactHeight: model.liveCaptions.compactHeight,
+            panelPinned: model.panelPinned,
+            panelVisible: model.panelVisible,
+            statusTitle: model.active ? " " + recordingTime(model.snapshot?.elapsedSeconds ?? 0) : "",
+            recordMenuTitle: model.active ? "停止录音" : "开始录音",
+            recordMenuEnabled: model.active ? model.canStop : model.canStart,
+            panelMenuEnabled: model.panelVisible
+        )
     }
 }
