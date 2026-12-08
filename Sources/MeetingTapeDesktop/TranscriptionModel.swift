@@ -5,13 +5,6 @@ import Foundation
 import MeetingTapeTranscription
 
 actor TranscriptionWorker {
-    struct FileSignature: Equatable, Sendable {
-        var path: String
-        var mtimeSeconds: Int64
-        var mtimeNanoseconds: Int64
-        var size: Int64
-    }
-
     private struct ResultCacheKey: Hashable {
         var taskID: String
         var model: TranscriptModel
@@ -21,7 +14,7 @@ actor TranscriptionWorker {
         var revision: String
         var runState: TranscriptRunState
         var sourceStates: [TranscriptRunState]
-        var signatures: [FileSignature?]
+        var signatures: [TranscriptFileSignature?]
         var result: TranscriptResult?
     }
 
@@ -58,7 +51,7 @@ actor TranscriptionWorker {
         cachedCredentialConfigured = value
     }
 
-    func refresh() throws -> Snapshot {
+    func refresh(forceCredentialRefresh: Bool = false) throws -> Snapshot {
         refreshCount += 1
         let store = try TranscriptionStore(root: storeRoot)
         let rawTasks = try store.tasks()
@@ -76,12 +69,12 @@ actor TranscriptionWorker {
         for task in tasks {
             for run in task.runs {
                 let key = ResultCacheKey(taskID: task.id, model: run.model)
-                var signatures: [FileSignature?] = []
+                var signatures: [TranscriptFileSignature?] = []
                 signatures.reserveCapacity(run.sources.count * 2)
                 for source in run.sources {
                     for partial in [false, true] {
                         let url = try? store.resultPath(task.id, model: run.model, source: source.source, partial: partial)
-                        signatures.append(url.flatMap(Self.fileSignature))
+                        signatures.append(url.flatMap(TranscriptFileSignature.of))
                     }
                 }
                 let sourceStates = run.sources.map(\.state)
@@ -95,22 +88,37 @@ actor TranscriptionWorker {
                     }
                     continue
                 }
-                let loaded = try? store.result(task.id, model: run.model)
-                if loaded != nil { resultDecodeCount += 1 }
-                resultCache[key] = CachedResult(
-                    revision: run.revision,
-                    runState: run.state,
-                    sourceStates: sourceStates,
-                    signatures: signatures,
-                    result: loaded
-                )
-                if let loaded {
-                    values[task.id, default: [:]][run.model] = loaded
+                if let decoded = try? store.resultWithSignatures(task.id, model: run.model) {
+                    resultDecodeCount += 1
+                    resultCache[key] = CachedResult(
+                        revision: run.revision,
+                        runState: run.state,
+                        sourceStates: sourceStates,
+                        signatures: decoded.signatures,
+                        result: decoded.result
+                    )
+                    values[task.id, default: [:]][run.model] = decoded.result
+                } else {
+                    var currentSignatures: [TranscriptFileSignature?] = []
+                    currentSignatures.reserveCapacity(run.sources.count * 2)
+                    for source in run.sources {
+                        for partial in [false, true] {
+                            let url = try? store.resultPath(task.id, model: run.model, source: source.source, partial: partial)
+                            currentSignatures.append(url.flatMap(TranscriptFileSignature.of))
+                        }
+                    }
+                    resultCache[key] = CachedResult(
+                        revision: run.revision,
+                        runState: run.state,
+                        sourceStates: sourceStates,
+                        signatures: currentSignatures,
+                        result: nil
+                    )
                 }
             }
         }
 
-        let configured = credentialConfigured(forceRefresh: false)
+        let configured = credentialConfigured(forceRefresh: forceCredentialRefresh)
         let inventory = try LocalModels.inventory(includeExisting: false, credentialConfigured: configured, store: store)
         return Snapshot(tasks: tasks, results: values, inventory: inventory)
     }
@@ -120,7 +128,8 @@ actor TranscriptionWorker {
     }
 
     func retry(taskID: String, model: TranscriptModel, source: TranscriptSource) throws {
-        _ = try TranscriptionManager.retry(taskID, model: model, source: source)
+        let store = try storeRoot.map { try TranscriptionStore(root: $0) }
+        _ = try TranscriptionManager.retry(taskID, model: model, source: source, store: store)
     }
 
     func install(model: TranscriptModel, profile: String, reuse: Bool, reuseRoot: String?) throws {
@@ -158,19 +167,10 @@ actor TranscriptionWorker {
     }
 
     func watchedDirectories() -> [URL] {
-        guard let store = try? TranscriptionStore(root: storeRoot) else { return [] }
-        return [store.root, store.root.appendingPathComponent("tasks")]
-    }
-
-    private static func fileSignature(for url: URL) -> FileSignature? {
-        var info = stat()
-        guard stat(url.path, &info) == 0 else { return nil }
-        return FileSignature(
-            path: url.path,
-            mtimeSeconds: Int64(info.st_mtimespec.tv_sec),
-            mtimeNanoseconds: Int64(info.st_mtimespec.tv_nsec),
-            size: Int64(info.st_size)
-        )
+        let resolvedRoot = storeRoot
+            ?? ProcessInfo.processInfo.environment["MEETINGTAPE_TRANSCRIPTION_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape/transcription")
+        return [resolvedRoot, resolvedRoot.appendingPathComponent("tasks")]
     }
 }
 
@@ -263,11 +263,10 @@ final class TranscriptionModel: ObservableObject {
         directoryWatchers.removeAll()
         let directories = await worker.watchedDirectories()
         for dir in directories {
-            if let watcher = DirectoryWatcher(directory: dir, onChange: { [weak self] in
+            let watcher = DirectoryWatcher(directory: dir, onChange: { [weak self] in
                 Task { @MainActor [weak self] in self?.notifyExternalChange() }
-            }) {
-                directoryWatchers.append(watcher)
-            }
+            })
+            directoryWatchers.append(watcher)
         }
     }
 
@@ -302,7 +301,18 @@ final class TranscriptionModel: ObservableObject {
         }
     }
 
-    @discardableResult func refresh(duringOperation: Bool = false) async -> Bool {
+    func refreshCredentialStatus() {
+        Task { [weak self] in
+            _ = await self?.refreshCredentialStatusNow()
+        }
+    }
+
+    @discardableResult func refreshCredentialStatusNow() async -> Bool {
+        if polling { await withCheckedContinuation { pollingWaiters.append($0) } }
+        return await refresh(duringOperation: false, forceCredentialRefresh: true)
+    }
+
+    @discardableResult func refresh(duringOperation: Bool = false, forceCredentialRefresh: Bool = false) async -> Bool {
         guard !polling, !busy || duringOperation else { return false }
         polling = true
         defer {
@@ -312,7 +322,7 @@ final class TranscriptionModel: ObservableObject {
         }
         let revision = operationRevision
         do {
-            let snapshot = try await worker.refresh()
+            let snapshot = try await worker.refresh(forceCredentialRefresh: forceCredentialRefresh)
             guard revision == operationRevision else { return false }
             self.tasks = snapshot.tasks
             self.results = snapshot.results

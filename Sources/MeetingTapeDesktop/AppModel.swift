@@ -10,8 +10,8 @@ final class AppModel: ObservableObject {
     @Published var selectedID: String?
     @Published var query = ""
     @Published var filter = "all"
-    @Published var snapshot: SessionSnapshot?
-    @Published var operation: String?
+    @Published var snapshot: SessionSnapshot? { didSet { notifyUpdateBusyIfChanged() } }
+    @Published var operation: String? { didSet { notifyUpdateBusyIfChanged() } }
     @Published var activeTitle = "新录音" {
         didSet {
             guard active, let sessionID = snapshot?.sessionID else { return }
@@ -35,9 +35,10 @@ final class AppModel: ObservableObject {
     @Published var outputDirectory: String
     @Published var keepRaw: Bool
     @Published var showingOnboarding = false
-    @Published var installingUpdate = false
-    private(set) var recordingStatusLoaded = false
+    @Published var installingUpdate = false { didSet { onChange?() } }
+    private(set) var recordingStatusLoaded = false { didSet { notifyUpdateBusyIfChanged() } }
     var onChange: (() -> Void)?
+    var onUpdateBusyChange: (() -> Void)?
     var onOpenLibrary: (() -> Void)?
     var onShowRecordingPanel: (() -> Void)?
     var onOpenSettings: (() -> Void)?
@@ -60,7 +61,8 @@ final class AppModel: ObservableObject {
     private var idleFallbackTask: Task<Void, Never>?
     private var watcherDebounceTask: Task<Void, Never>?
     private var directoryWatchers: [DirectoryWatcher] = []
-    private var cancellables: Set<AnyCancellable> = []
+    private var busyObserversBound = false
+    private var lastReportedUpdateBusy: Bool?
     private var monitoringStarted = false
     private var player: AVAudioPlayer?
     private var playbackTimer: Timer?
@@ -90,6 +92,8 @@ final class AppModel: ObservableObject {
             ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape").path
         keepRaw = defaults.bool(forKey: "keepRaw")
         retainedRecoveryPath = defaults.string(forKey: "retainedRecoveryPath")
+        self.transcription.onStateChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+        self.liveCaptions.onInstallingLocalChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
     }
 
     deinit {
@@ -166,19 +170,24 @@ final class AppModel: ObservableObject {
         transcription.stopMonitoring()
     }
 
-    private func bindBusyObservers() {
-        guard cancellables.isEmpty else { return }
-        transcription.onStateChange = { [weak self] in self?.onChange?() }
-        liveCaptions.$installingLocal
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.onChange?() }
-            .store(in: &cancellables)
-        minutes.$busySessionIDs
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in self?.onChange?() }
-            .store(in: &cancellables)
+    func notifyUpdateBusyIfChanged() {
+        let current = updateBusy
+        guard lastReportedUpdateBusy != current else { return }
+        lastReportedUpdateBusy = current
+        onUpdateBusyChange?()
+    }
+
+    func handleApplicationDidBecomeActive() {
+        guard transcription.stateLoaded else { return }
+        transcription.refreshCredentialStatus()
+    }
+
+    func bindBusyObservers() {
+        guard !busyObserversBound else { return }
+        busyObserversBound = true
+        transcription.onStateChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+        liveCaptions.onInstallingLocalChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+        minutes.onBusyChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
     }
 
     private func startDirectoryWatchers() {
@@ -187,11 +196,10 @@ final class AppModel: ObservableObject {
         guard let paths = try? HostPaths(environment: hostWatchEnvironment) else { return }
         let directories = [paths.directory, paths.transportDirectory]
         for dir in directories {
-            if let watcher = DirectoryWatcher(directory: dir, onChange: { [weak self] in
+            let watcher = DirectoryWatcher(directory: dir, onChange: { [weak self] in
                 Task { @MainActor [weak self] in self?.handleDirectoryChange() }
-            }) {
-                directoryWatchers.append(watcher)
-            }
+            })
+            directoryWatchers.append(watcher)
         }
     }
 

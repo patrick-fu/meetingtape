@@ -242,24 +242,31 @@ private struct TranslationProjectionKey: Hashable {
 
 extension LiveCaptionStore {
     func startTranslation(_ sessionID: String, id: String, runID: String, throttleSeconds: Double = 0) throws -> CaptionTranslationJob? {
-        guard let entry = try loadEntry(sessionID), let i = entry.archive.translationJobs.firstIndex(where: { $0.id == id && $0.runID == runID && $0.state == .queued }) else { return nil }
-        let previous = entry.archive
-        entry.archive.translationJobs[i].state = .running
-        let began = Date(), job = entry.archive.translationJobs[i]
-        var attempt = CaptionTranslationAttempt(startedAt: began, queueSeconds: max(0, began.timeIntervalSince(job.readyAt) - throttleSeconds))
-        attempt.throttleSeconds = throttleSeconds
-        attempt.retryWaitSeconds = job.attempts.last?.finishedAt.map { max(0, min(began, job.readyAt).timeIntervalSince($0)) } ?? 0
-        entry.archive.translationJobs[i].attempts.append(attempt)
-        entry.archive.updateRevision += 1
-        entry.dirty = true
-        do {
-            try flushEntryImmediately(sessionID)
-        } catch {
-            entry.archive = previous
-            entry.dirty = false
-            throw error
+        try withSessionLock(sessionID, shared: false, createDirectory: true) {
+            guard let entry = try loadEntryLocked(sessionID), let i = entry.archive.translationJobs.firstIndex(where: { $0.id == id && $0.runID == runID && $0.state == .queued }) else { return nil }
+            let previous = entry.archive
+            let previousDirty = entry.dirty
+            let previousPending = entry.pendingMutations
+            entry.archive.translationJobs[i].state = .running
+            let began = Date(), job = entry.archive.translationJobs[i]
+            var attempt = CaptionTranslationAttempt(startedAt: began, queueSeconds: max(0, began.timeIntervalSince(job.readyAt) - throttleSeconds))
+            attempt.throttleSeconds = throttleSeconds
+            attempt.retryWaitSeconds = job.attempts.last?.finishedAt.map { max(0, min(began, job.readyAt).timeIntervalSince($0)) } ?? 0
+            entry.archive.translationJobs[i].attempts.append(attempt)
+            entry.archive.updateRevision += 1
+            entry.dirty = true
+            do {
+                try flushEntryImmediatelyLocked(sessionID)
+            } catch {
+                entry.archive = previous
+                entry.dirty = previousDirty
+                entry.pendingMutations = previousPending
+                entry.rebuildIndices()
+                if previousDirty { ensureScheduledFlushTask(for: sessionID) }
+                throw error
+            }
+            return entry.archive.translationJobs[i]
         }
-        return entry.archive.translationJobs[i]
     }
 
     func finishTranslation(_ sessionID: String, job: CaptionTranslationJob, response: CaptionTranslation, elapsed: Double, receivedAt: Date = Date(), receivedUptime: Double = ProcessInfo.processInfo.systemUptime) throws -> LiveCaptionArchive {
@@ -293,78 +300,103 @@ extension LiveCaptionStore {
     }
 
     private func changeTranslation(_ sessionID: String, job: CaptionTranslationJob, change: (inout CaptionTranslationJob) -> Void) throws -> LiveCaptionArchive {
-        guard let entry = try loadEntry(sessionID), let i = entry.archive.translationJobs.firstIndex(where: { $0.id == job.id && $0.attempts.last?.id == job.attempts.last?.id }) else { throw TranscriptionFailure("译文任务不存在。") }
-        let previous = entry.archive
-        change(&entry.archive.translationJobs[i])
-        entry.archive.projectTranslations(); entry.archive.refreshCompletion(); entry.archive.updateRevision += 1
-        entry.dirty = true
-        do {
-            try flushEntryImmediately(sessionID)
-        } catch {
-            entry.archive = previous
-            entry.rebuildIndices()
-            throw error
+        try withSessionLock(sessionID, shared: false, createDirectory: true) {
+            guard let entry = try loadEntryLocked(sessionID), let i = entry.archive.translationJobs.firstIndex(where: { $0.id == job.id && $0.attempts.last?.id == job.attempts.last?.id }) else { throw TranscriptionFailure("译文任务不存在。") }
+            let previous = entry.archive
+            let previousDirty = entry.dirty
+            let previousPending = entry.pendingMutations
+            change(&entry.archive.translationJobs[i])
+            entry.archive.projectTranslations(); entry.archive.refreshCompletion(); entry.archive.updateRevision += 1
+            entry.dirty = true
+            do {
+                try flushEntryImmediatelyLocked(sessionID)
+            } catch {
+                entry.archive = previous
+                entry.dirty = previousDirty
+                entry.pendingMutations = previousPending
+                entry.rebuildIndices()
+                if previousDirty { ensureScheduledFlushTask(for: sessionID) }
+                throw error
+            }
+            for segment in entry.archive.segments { entry.segmentByID[segment.id] = segment }
+            return entry.archive
         }
-        for segment in entry.archive.segments { entry.segmentByID[segment.id] = segment }
-        return entry.archive
     }
 
     func interruptTranslations(_ sessionID: String, runID: String) throws -> LiveCaptionArchive {
-        let (entry, _) = try loadOrCreateEntry(sessionID)
-        let key = entry.archive.sessionID.lowercased()
-        let previous = entry.archive
-        entry.archive.schemaVersion = 3
-        if !entry.archive.translationSealedRuns.contains(runID) { entry.archive.translationSealedRuns.append(runID) }
-        for i in entry.archive.translationJobs.indices where entry.archive.translationJobs[i].runID == runID && [.queued, .running].contains(entry.archive.translationJobs[i].state) { entry.archive.translationJobs[i].state = .interrupted }
-        for i in entry.archive.connections.indices where !["completed", "cancelled", "failed"].contains(entry.archive.connections[i].state) { entry.archive.connections[i].state = "cancelled" }
-        entry.archive.projectTranslations(); entry.archive.refreshCompletion(); entry.archive.updateRevision += 1
-        entry.dirty = true
-        commitEntry(entry, for: key)
-        do {
-            try flushEntryImmediately(sessionID)
-        } catch {
-            entry.archive = previous
-            entry.rebuildIndices()
-            throw error
+        try withSessionLock(sessionID, shared: false, createDirectory: true) {
+            let (entry, isNew) = try loadOrCreateEntryLocked(sessionID)
+            let key = try normalizedID(sessionID)
+            let previous = entry.archive
+            let previousDirty = entry.dirty
+            let previousPending = entry.pendingMutations
+            entry.archive.schemaVersion = 3
+            if !entry.archive.translationSealedRuns.contains(runID) { entry.archive.translationSealedRuns.append(runID) }
+            for i in entry.archive.translationJobs.indices where entry.archive.translationJobs[i].runID == runID && [.queued, .running].contains(entry.archive.translationJobs[i].state) { entry.archive.translationJobs[i].state = .interrupted }
+            for i in entry.archive.connections.indices where !["completed", "cancelled", "failed"].contains(entry.archive.connections[i].state) { entry.archive.connections[i].state = "cancelled" }
+            entry.archive.projectTranslations(); entry.archive.refreshCompletion(); entry.archive.updateRevision += 1
+            entry.dirty = true
+            commitEntry(entry, for: key)
+            do {
+                try flushEntryImmediatelyLocked(sessionID)
+            } catch {
+                if isNew {
+                    removeEntry(for: key)
+                } else {
+                    entry.archive = previous
+                    entry.dirty = previousDirty
+                    entry.pendingMutations = previousPending
+                    entry.rebuildIndices()
+                    if previousDirty { ensureScheduledFlushTask(for: sessionID) }
+                }
+                throw error
+            }
+            return entry.archive
         }
-        return entry.archive
     }
 
     func beginTranslationCompletion(_ sessionID: String, parentID: String?, operationID: String, runID: String, includeCompleted: Bool) throws -> LiveCaptionArchive {
-        guard UUID(uuidString: operationID) != nil, let entry = try loadEntry(sessionID) else { throw TranscriptionFailure("没有可补齐的字幕归档。") }
-        if entry.archive.translationVersions.contains(where: { $0.id == operationID }) { return entry.archive }
-        if let parentID, !entry.archive.translationVersions.contains(where: { $0.id == parentID }) { throw TranscriptionFailure("原字幕版本不存在。") }
-        let parent = entry.archive.viewingTranslationVersion(parentID)
-        var lineage: [String?] = [parentID]
-        var ancestor = parentID
-        while let id = ancestor, let version = entry.archive.translationVersions.first(where: { $0.id == id }), !lineage.contains(version.parentID) {
-            lineage.append(version.parentID); ancestor = version.parentID
+        try withSessionLock(sessionID, shared: false, createDirectory: true) {
+            guard UUID(uuidString: operationID) != nil, let entry = try loadEntryLocked(sessionID) else { throw TranscriptionFailure("没有可补齐的字幕归档。") }
+            if entry.archive.translationVersions.contains(where: { $0.id == operationID }) { return entry.archive }
+            if let parentID, !entry.archive.translationVersions.contains(where: { $0.id == parentID }) { throw TranscriptionFailure("原字幕版本不存在。") }
+            let parent = entry.archive.viewingTranslationVersion(parentID)
+            var lineage: [String?] = [parentID]
+            var ancestor = parentID
+            while let id = ancestor, let version = entry.archive.translationVersions.first(where: { $0.id == id }), !lineage.contains(version.parentID) {
+                lineage.append(version.parentID); ancestor = version.parentID
+            }
+            var jobs: [CaptionTranslationJob] = []
+            for segment in parent.segments {
+                guard includeCompleted || segment.translation?.state == .pending || segment.translation?.state == .failed || segment.translation?.state == .interrupted else { continue }
+                guard var job = lineage.lazy.compactMap({ ancestor in entry.archive.translationJobs.last { $0.versionID == ancestor && $0.segmentID == segment.id && $0.revision == segment.revision } }).first, !job.input.isEmpty else { continue }
+                job.id = UUID().uuidString.lowercased(); job.versionID = operationID; job.runID = runID
+                job.state = .queued; job.attempts = []; job.result = nil; job.message = nil; job.queuedAt = Date(); job.readyAt = Date()
+                job.glossary = try ConfirmedTermStore().effective(recordingID: sessionID).glossary(target: job.targetLanguage)
+                jobs.append(job)
+            }
+            guard !jobs.isEmpty else { throw TranscriptionFailure("此版本没有可恢复的翻译输入。") }
+            guard entry.archive.translationVersions.count < 100, entry.archive.translationJobs.count + jobs.count <= 60_000 else {
+                throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
+            }
+            let previous = entry.archive
+            let previousDirty = entry.dirty
+            let previousPending = entry.pendingMutations
+            entry.archive.translationVersions.append(CaptionTranslationVersion(id: operationID, parentID: parentID, segments: parent.segments, title: "字幕译文 \(entry.archive.translationVersions.count + 2)"))
+            entry.archive.translationJobs += jobs
+            entry.archive.schemaVersion = 3; entry.archive.projectTranslations(); entry.archive.updateRevision += 1
+            entry.dirty = true
+            do {
+                try flushEntryImmediatelyLocked(sessionID)
+            } catch {
+                entry.archive = previous
+                entry.dirty = previousDirty
+                entry.pendingMutations = previousPending
+                entry.rebuildIndices()
+                if previousDirty { ensureScheduledFlushTask(for: sessionID) }
+                throw error
+            }
+            return entry.archive
         }
-        var jobs: [CaptionTranslationJob] = []
-        for segment in parent.segments {
-            guard includeCompleted || segment.translation?.state == .pending || segment.translation?.state == .failed || segment.translation?.state == .interrupted else { continue }
-            guard var job = lineage.lazy.compactMap({ ancestor in entry.archive.translationJobs.last { $0.versionID == ancestor && $0.segmentID == segment.id && $0.revision == segment.revision } }).first, !job.input.isEmpty else { continue }
-            job.id = UUID().uuidString.lowercased(); job.versionID = operationID; job.runID = runID
-            job.state = .queued; job.attempts = []; job.result = nil; job.message = nil; job.queuedAt = Date(); job.readyAt = Date()
-            job.glossary = try ConfirmedTermStore().effective(recordingID: sessionID).glossary(target: job.targetLanguage)
-            jobs.append(job)
-        }
-        guard !jobs.isEmpty else { throw TranscriptionFailure("此版本没有可恢复的翻译输入。") }
-        guard entry.archive.translationVersions.count < 100, entry.archive.translationJobs.count + jobs.count <= 60_000 else {
-            throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
-        }
-        let previous = entry.archive
-        entry.archive.translationVersions.append(CaptionTranslationVersion(id: operationID, parentID: parentID, segments: parent.segments, title: "字幕译文 \(entry.archive.translationVersions.count + 2)"))
-        entry.archive.translationJobs += jobs
-        entry.archive.schemaVersion = 3; entry.archive.projectTranslations(); entry.archive.updateRevision += 1
-        entry.dirty = true
-        do {
-            try flushEntryImmediately(sessionID)
-        } catch {
-            entry.archive = previous
-            entry.rebuildIndices()
-            throw error
-        }
-        return entry.archive
     }
 }

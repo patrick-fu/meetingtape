@@ -19,10 +19,13 @@ final class LiveAudioReader {
         var snapshot: SessionSnapshot
     }
     private struct ManifestSignature: Equatable {
+        var device: UInt64
+        var inode: UInt64
+        var ctimeSeconds: Int64
+        var ctimeNanoseconds: Int64
         var mtimeSeconds: Int64
         var mtimeNanoseconds: Int64
         var size: Int64
-        var inode: UInt64
     }
 
     let sessionID: String
@@ -73,10 +76,13 @@ final class LiveAudioReader {
             return nil
         }
         let signature = ManifestSignature(
+            device: UInt64(manifestInfo.st_dev),
+            inode: UInt64(manifestInfo.st_ino),
+            ctimeSeconds: Int64(manifestInfo.st_ctimespec.tv_sec),
+            ctimeNanoseconds: Int64(manifestInfo.st_ctimespec.tv_nsec),
             mtimeSeconds: Int64(manifestInfo.st_mtimespec.tv_sec),
             mtimeNanoseconds: Int64(manifestInfo.st_mtimespec.tv_nsec),
-            size: Int64(manifestInfo.st_size),
-            inode: UInt64(manifestInfo.st_ino)
+            size: Int64(manifestInfo.st_size)
         )
 
         let value: Manifest
@@ -107,8 +113,7 @@ final class LiveAudioReader {
             let canReusePrefix = stablePrefix > 0
                 && decoded.spans.count >= stablePrefix
                 && validatedSpanOffsets.count >= stablePrefix
-                && decoded.spans[0] == previousSpans[0]
-                && decoded.spans[stablePrefix - 1] == previousSpans[stablePrefix - 1]
+                && decoded.spans[..<stablePrefix].elementsEqual(previousSpans[..<stablePrefix])
 
             let startIndex: Int
             var previousEnd: Int64

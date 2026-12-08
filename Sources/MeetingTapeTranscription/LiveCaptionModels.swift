@@ -97,37 +97,76 @@ struct ObservationLookupKey: Hashable {
     var revision: Int
 }
 
+struct DiskFileIdentity: Equatable, Sendable {
+    var dev: UInt64
+    var ino: UInt64
+    var ctimeSec: Int64
+    var ctimeNsec: Int64
+    var mtimeSec: Int64
+    var mtimeNsec: Int64
+    var size: Int64
+
+    static func from(_ info: stat) -> DiskFileIdentity {
+        DiskFileIdentity(
+            dev: UInt64(info.st_dev),
+            ino: UInt64(info.st_ino),
+            ctimeSec: Int64(info.st_ctimespec.tv_sec),
+            ctimeNsec: Int64(info.st_ctimespec.tv_nsec),
+            mtimeSec: Int64(info.st_mtimespec.tv_sec),
+            mtimeNsec: Int64(info.st_mtimespec.tv_nsec),
+            size: Int64(info.st_size)
+        )
+    }
+
+    static func of(_ url: URL) -> DiskFileIdentity? {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        return from(info)
+    }
+}
+
+struct SessionDiskState: Equatable, Sendable {
+    var main: DiskFileIdentity?
+    var sidecar: DiskFileIdentity?
+}
+
+enum PendingCaptionMutation {
+    case recordControls(time: Double, mode: RecognitionMode, options: SubtitleOptions, newObserver: Bool)
+    case updateConnection(mode: RecognitionMode, connection: CaptionConnection, segments: [LiveCaptionSegment], translationInputs: [LiveCaptionSegment], options: SubtitleOptions?, runID: String)
+    case translationAck(jobID: String, attemptID: String, producerID: String, uptime: Double, date: Date)
+}
+
 public actor LiveCaptionStore {
     private let directory: URL
     private let flushInterval: Duration
     private var cache: [String: CachedSession] = [:]
+    private var flushTasks: [String: Task<Void, Never>] = [:]
     public private(set) var persistedBytesWritten: Int64 = 0
     public private(set) var mainJSONWriteCount = 0
     public private(set) var sidecarAppendCount = 0
+    public private(set) var lastScheduledFlushError: String?
+    public private(set) var scheduledFlushErrors: [String: String] = [:]
 
     final class CachedSession {
         var archive: LiveCaptionArchive
         var dirty = false
         var persistedOnDisk = false
+        var diskState: SessionDiskState
+        var pendingMutations: [PendingCaptionMutation] = []
         var segmentByID: [String: LiveCaptionSegment] = [:]
         var observationIDs: Set<String> = []
         var observationIndicesByKey: [ObservationLookupKey: [Int]] = [:]
         var syncedObservationIDs: Set<String> = []
         var hasUnsyncedLegacyInlineObservations = false
-        var sidecarTruncateOffset: Int64?
-        var sidecarEndsWithNewline = true
-        var flushTask: Task<Void, Never>?
         var lastFlushedAt: ContinuousClock.Instant?
 
-        init(archive: LiveCaptionArchive, persistedOnDisk: Bool, syncedObservationIDs: Set<String> = [],
-             hasUnsyncedLegacyInlineObservations: Bool = false, sidecarTruncateOffset: Int64? = nil,
-             sidecarEndsWithNewline: Bool = true) {
+        init(archive: LiveCaptionArchive, persistedOnDisk: Bool, diskState: SessionDiskState = SessionDiskState(),
+             syncedObservationIDs: Set<String> = [], hasUnsyncedLegacyInlineObservations: Bool = false) {
             self.archive = archive
             self.persistedOnDisk = persistedOnDisk
+            self.diskState = diskState
             self.syncedObservationIDs = syncedObservationIDs
             self.hasUnsyncedLegacyInlineObservations = hasUnsyncedLegacyInlineObservations
-            self.sidecarTruncateOffset = sidecarTruncateOffset
-            self.sidecarEndsWithNewline = sidecarEndsWithNewline
             rebuildIndices()
         }
 
@@ -144,6 +183,55 @@ public actor LiveCaptionStore {
                 observationIndicesByKey[ObservationLookupKey(segmentID: observation.segmentID, revision: observation.revision), default: []].append(index)
             }
         }
+
+        func recordPending(_ mutation: PendingCaptionMutation) {
+            switch mutation {
+            case let .recordControls(time, mode, options, newObserver):
+                if !newObserver, let last = pendingMutations.last,
+                   case let .recordControls(prevTime, prevMode, prevOptions, prevNewObserver) = last,
+                   !prevNewObserver, prevMode == mode, prevOptions == options, time >= prevTime {
+                    pendingMutations[pendingMutations.count - 1] = .recordControls(time: time, mode: mode, options: options, newObserver: false)
+                    return
+                }
+                pendingMutations.append(mutation)
+            case let .updateConnection(mode, connection, segments, translationInputs, options, runID):
+                if let idx = pendingMutations.lastIndex(where: {
+                    if case let .updateConnection(_, existingConn, _, _, _, _) = $0 {
+                        return existingConn.id == connection.id
+                    }
+                    return false
+                }) {
+                    if case let .updateConnection(_, _, _, prevInputs, _, _) = pendingMutations[idx] {
+                        var mergedInputs = prevInputs
+                        for input in translationInputs {
+                            if let existingIdx = mergedInputs.firstIndex(where: { $0.id == input.id && $0.revision == input.revision }) {
+                                mergedInputs[existingIdx] = input
+                            } else {
+                                mergedInputs.append(input)
+                            }
+                        }
+                        pendingMutations[idx] = .updateConnection(
+                            mode: mode,
+                            connection: connection,
+                            segments: segments,
+                            translationInputs: mergedInputs,
+                            options: options,
+                            runID: runID
+                        )
+                        return
+                    }
+                }
+                pendingMutations.append(mutation)
+            case let .translationAck(jobID, attemptID, _, _, _):
+                if pendingMutations.contains(where: {
+                    if case let .translationAck(j, a, _, _, _) = $0 { return j == jobID && a == attemptID }
+                    return false
+                }) {
+                    return
+                }
+                pendingMutations.append(mutation)
+            }
+        }
     }
 
     public init(directory: URL? = nil, flushInterval: Duration = .seconds(3)) {
@@ -153,41 +241,90 @@ public actor LiveCaptionStore {
         self.flushInterval = flushInterval
     }
 
+    deinit {
+        for task in flushTasks.values {
+            task.cancel()
+        }
+    }
+
     public func load(_ sessionID: String) throws -> LiveCaptionArchive? {
-        try loadEntry(sessionID)?.archive
+        let key = try normalizedID(sessionID)
+        let mainPath = try file(sessionID)
+        if cache[key] == nil, !FileManager.default.fileExists(atPath: mainPath.path) {
+            return nil
+        }
+        return try withSessionLock(sessionID, shared: true, createDirectory: false) {
+            try loadEntryLocked(sessionID)?.archive
+        }
     }
 
     public nonisolated func readSnapshot(_ sessionID: String) throws -> LiveCaptionArchive? {
-        try readSnapshotDetailed(sessionID)?.archive
+        let mainPath = try file(sessionID)
+        guard FileManager.default.fileExists(atPath: mainPath.path) else { return nil }
+        return try withSessionLock(sessionID, shared: true, createDirectory: false) {
+            try readSnapshotDetailedLocked(sessionID)?.archive
+        }
     }
 
     private struct DiskSnapshot {
         var archive: LiveCaptionArchive
+        var diskState: SessionDiskState
         var syncedObservationIDs: Set<String>
         var hasUnsyncedLegacyInlineObservations: Bool
-        var sidecarTruncateOffset: Int64?
-        var sidecarEndsWithNewline: Bool
     }
 
-    private nonisolated func readSnapshotDetailed(_ sessionID: String) throws -> DiskSnapshot? {
+    nonisolated func withSessionLock<T>(_ sessionID: String, shared: Bool = false, createDirectory: Bool = true, _ body: () throws -> T) throws -> T {
+        if createDirectory {
+            try ensureDirectory()
+        } else {
+            var dirInfo = stat()
+            guard stat(directory.path, &dirInfo) == 0 else {
+                return try body()
+            }
+        }
+        let lockPath = try lockFile(sessionID)
+        let fd = open(lockPath.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            if !createDirectory && (errno == ENOENT || errno == EACCES || errno == EROFS) {
+                return try body()
+            }
+            throw TranscriptionFailure("无法获取实时字幕会话锁（\(String(cString: strerror(errno)))）。")
+        }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        _ = fchmod(fd, 0o600)
+        let mode = shared ? LOCK_SH : LOCK_EX
+        while flock(fd, mode) != 0 {
+            if errno == EINTR { continue }
+            throw TranscriptionFailure("无法锁定实时字幕会话（\(String(cString: strerror(errno)))）。")
+        }
+        return try body()
+    }
+
+    private nonisolated func currentDiskStateLocked(_ sessionID: String) throws -> SessionDiskState {
+        SessionDiskState(
+            main: DiskFileIdentity.of(try file(sessionID)),
+            sidecar: DiskFileIdentity.of(try sidecarFile(sessionID))
+        )
+    }
+
+    private nonisolated func readSnapshotDetailedLocked(_ sessionID: String) throws -> DiskSnapshot? {
         let path = try file(sessionID)
-        guard FileManager.default.fileExists(atPath: path.path) else { return nil }
-        let size = try path.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size <= 16 * 1_048_576 else { throw TranscriptionFailure("实时字幕文件过大。") }
+        guard let mainIdentity = DiskFileIdentity.of(path) else { return nil }
+        guard mainIdentity.size <= 16 * 1_048_576 else { throw TranscriptionFailure("实时字幕文件过大。") }
         var value = try JSONDecoder().decode(LiveCaptionArchive.self, from: Data(contentsOf: path))
         guard UUID(uuidString: value.sessionID) == UUID(uuidString: sessionID) else { throw TranscriptionFailure("实时字幕文件与录音不匹配。") }
         let inlineObservationIDs = Set(value.recognitionObservations.map(\.id))
         var syncedObservationIDs: Set<String> = []
-        var sidecarTruncateOffset: Int64?
-        var sidecarEndsWithNewline = true
 
         let sidecar = try sidecarFile(sessionID)
-        if FileManager.default.fileExists(atPath: sidecar.path) {
-            let sidecarSize = try sidecar.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard sidecarSize <= 64 * 1_048_576 else { throw TranscriptionFailure("实时字幕观测文件过大。") }
+        let sidecarIdentity = DiskFileIdentity.of(sidecar)
+        if let sidecarIdentity {
+            guard sidecarIdentity.size <= 64 * 1_048_576 else { throw TranscriptionFailure("实时字幕观测文件过大。") }
             let raw = try Data(contentsOf: sidecar)
             if !raw.isEmpty {
-                sidecarEndsWithNewline = raw.last == 0x0A
                 var knownIndex: [String: Int] = [:]
                 knownIndex.reserveCapacity(value.recognitionObservations.count)
                 var byKey: [ObservationLookupKey: [Int]] = [:]
@@ -196,7 +333,6 @@ public actor LiveCaptionStore {
                     byKey[ObservationLookupKey(segmentID: item.segmentID, revision: item.revision), default: []].append(index)
                 }
 
-                // Split raw data into line ranges preserving exact byte offsets so we can detect truncated tails.
                 struct LineSpan {
                     var start: Int
                     var end: Int
@@ -222,7 +358,6 @@ public actor LiveCaptionStore {
                     } catch {
                         if lineIndex == nonEmptyLines.count - 1 {
                             // Crash mid-write tail truncation: tolerate and preserve all prior records.
-                            sidecarTruncateOffset = Int64(span.start)
                             break
                         }
                         throw TranscriptionFailure("实时字幕观测文件损坏。")
@@ -271,36 +406,66 @@ public actor LiveCaptionStore {
         let hasUnsyncedLegacy = !inlineObservationIDs.isSubset(of: syncedObservationIDs)
         return DiskSnapshot(
             archive: value,
+            diskState: SessionDiskState(main: mainIdentity, sidecar: sidecarIdentity),
             syncedObservationIDs: syncedObservationIDs,
-            hasUnsyncedLegacyInlineObservations: hasUnsyncedLegacy,
-            sidecarTruncateOffset: sidecarTruncateOffset,
-            sidecarEndsWithNewline: sidecarEndsWithNewline
+            hasUnsyncedLegacyInlineObservations: hasUnsyncedLegacy
         )
     }
 
-    func loadEntry(_ sessionID: String) throws -> CachedSession? {
+    func loadEntryLocked(_ sessionID: String) throws -> CachedSession? {
         let key = try normalizedID(sessionID)
-        if let cached = cache[key] { return cached }
-        guard let loaded = try readSnapshotDetailed(sessionID) else { return nil }
+        let diskState = try currentDiskStateLocked(sessionID)
+        if let cached = cache[key] {
+            if cached.diskState == diskState {
+                return cached
+            }
+            if let loaded = try readSnapshotDetailedLocked(sessionID) {
+                cached.archive = loaded.archive
+                cached.persistedOnDisk = true
+                cached.diskState = loaded.diskState
+                cached.syncedObservationIDs = loaded.syncedObservationIDs
+                cached.hasUnsyncedLegacyInlineObservations = loaded.hasUnsyncedLegacyInlineObservations
+                cached.rebuildIndices()
+                if cached.dirty, !cached.pendingMutations.isEmpty {
+                    try replayPendingMutationsLocked(cached.pendingMutations, into: cached, sessionID: sessionID)
+                }
+                return cached
+            } else {
+                // Disk file was removed externally; keep dirty unpersisted entry or drop clean stale entry.
+                cached.diskState = diskState
+                cached.persistedOnDisk = false
+                if !cached.dirty {
+                    flushTasks.removeValue(forKey: key)?.cancel()
+                    cache.removeValue(forKey: key)
+                    return nil
+                }
+                return cached
+            }
+        }
+        guard let loaded = try readSnapshotDetailedLocked(sessionID) else { return nil }
         let entry = CachedSession(
             archive: loaded.archive,
             persistedOnDisk: true,
+            diskState: loaded.diskState,
             syncedObservationIDs: loaded.syncedObservationIDs,
-            hasUnsyncedLegacyInlineObservations: loaded.hasUnsyncedLegacyInlineObservations,
-            sidecarTruncateOffset: loaded.sidecarTruncateOffset,
-            sidecarEndsWithNewline: loaded.sidecarEndsWithNewline
+            hasUnsyncedLegacyInlineObservations: loaded.hasUnsyncedLegacyInlineObservations
         )
         cache[key] = entry
         return entry
     }
 
-    func loadOrCreateEntry(_ sessionID: String) throws -> (entry: CachedSession, isNew: Bool) {
-        if let existing = try loadEntry(sessionID) { return (existing, false) }
+    func loadOrCreateEntryLocked(_ sessionID: String) throws -> (entry: CachedSession, isNew: Bool) {
+        if let existing = try loadEntryLocked(sessionID) { return (existing, false) }
         return (CachedSession(archive: LiveCaptionArchive(sessionID: sessionID), persistedOnDisk: false), true)
     }
 
     func commitEntry(_ entry: CachedSession, for key: String) {
         cache[key] = entry
+    }
+
+    func removeEntry(for key: String) {
+        flushTasks.removeValue(forKey: key)?.cancel()
+        cache.removeValue(forKey: key)
     }
 
     public func save(_ value: LiveCaptionArchive) throws {
@@ -311,57 +476,66 @@ public actor LiveCaptionStore {
         }
 
         let mainData = try encodeMainArchive(value)
-        try ensureDirectory()
-
-        // Ensure sidecar holds all observations before writing main JSON without inline observations.
-        let sidecarPath = try sidecarFile(value.sessionID)
-        if !value.recognitionObservations.isEmpty {
-            let encoder = JSONEncoder()
-            var lines = Data()
-            lines.reserveCapacity(value.recognitionObservations.count * 256)
-            for obs in value.recognitionObservations {
-                lines.append(try encoder.encode(ObservationSidecarEntry(kind: .observation, observation: obs)))
-                lines.append(0x0A)
+        try withSessionLock(value.sessionID, shared: false, createDirectory: true) {
+            let sidecarPath = try sidecarFile(value.sessionID)
+            if !value.recognitionObservations.isEmpty {
+                let encoder = JSONEncoder()
+                var lines = Data()
+                lines.reserveCapacity(value.recognitionObservations.count * 256)
+                for obs in value.recognitionObservations {
+                    lines.append(try encoder.encode(ObservationSidecarEntry(kind: .observation, observation: obs)))
+                    lines.append(0x0A)
+                }
+                try lines.write(to: sidecarPath, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sidecarPath.path)
+                persistedBytesWritten += Int64(lines.count)
+                sidecarAppendCount += 1
             }
-            try lines.write(to: sidecarPath, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sidecarPath.path)
-            persistedBytesWritten += Int64(lines.count)
-            sidecarAppendCount += 1
+
+            let path = try file(value.sessionID)
+            try mainData.write(to: path, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+            persistedBytesWritten += Int64(mainData.count)
+            mainJSONWriteCount += 1
+
+            if value.recognitionObservations.isEmpty, FileManager.default.fileExists(atPath: sidecarPath.path) {
+                try? FileManager.default.removeItem(at: sidecarPath)
+            }
+
+            let newDiskState = try currentDiskStateLocked(value.sessionID)
+            flushTasks.removeValue(forKey: key)?.cancel()
+            let entry = CachedSession(
+                archive: value,
+                persistedOnDisk: true,
+                diskState: newDiskState,
+                syncedObservationIDs: Set(value.recognitionObservations.map(\.id)),
+                hasUnsyncedLegacyInlineObservations: false
+            )
+            entry.lastFlushedAt = .now
+            cache[key] = entry
+            clearScheduledFlushError(for: key)
         }
-
-        let path = try file(value.sessionID)
-        try mainData.write(to: path, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
-        persistedBytesWritten += Int64(mainData.count)
-        mainJSONWriteCount += 1
-
-        if value.recognitionObservations.isEmpty, FileManager.default.fileExists(atPath: sidecarPath.path) {
-            try? FileManager.default.removeItem(at: sidecarPath)
-        }
-
-        cache[key]?.flushTask?.cancel()
-        let entry = CachedSession(
-            archive: value,
-            persistedOnDisk: true,
-            syncedObservationIDs: Set(value.recognitionObservations.map(\.id)),
-            hasUnsyncedLegacyInlineObservations: false,
-            sidecarTruncateOffset: nil,
-            sidecarEndsWithNewline: true
-        )
-        entry.lastFlushedAt = .now
-        cache[key] = entry
     }
 
     public func flush(_ sessionID: String) throws {
         let key = try normalizedID(sessionID)
-        try flushKey(key)
+        guard let entry = cache[key], entry.dirty else { return }
+        try withSessionLock(sessionID, shared: false, createDirectory: true) {
+            try flushKeyLocked(key, sessionID: sessionID)
+        }
     }
 
     public func flushAll() throws {
         var firstError: (any Error)?
         for key in Array(cache.keys) {
-            do { try flushKey(key) }
-            catch { if firstError == nil { firstError = error } }
+            guard let entry = cache[key], entry.dirty else { continue }
+            do {
+                try withSessionLock(entry.archive.sessionID, shared: false, createDirectory: true) {
+                    try flushKeyLocked(key, sessionID: entry.archive.sessionID)
+                }
+            } catch {
+                if firstError == nil { firstError = error }
+            }
         }
         if let firstError { throw firstError }
     }
@@ -373,274 +547,505 @@ public actor LiveCaptionStore {
     public func recordControls(_ sessionID: String, at time: Double, mode: RecognitionMode, options: SubtitleOptions, newObserver: Bool, flushImmediately: Bool) throws {
         guard time.isFinite, time >= 0, time <= 172800 else { throw TranscriptionFailure("字幕覆盖时间无效。") }
         let key = try normalizedID(sessionID)
-        let (entry, isNew) = try loadOrCreateEntry(sessionID)
-        let previousMode = entry.archive.recognitionMode
-        let previousPartial = entry.archive.partial
-        let previousComplete = entry.archive.complete
-        let previousCoverageCount = entry.archive.coverage.count
+        try withSessionLock(sessionID, shared: false, createDirectory: true) {
+            let (entry, isNew) = try loadOrCreateEntryLocked(sessionID)
+            let previousSchema = entry.archive.schemaVersion
+            let previousMode = entry.archive.recognitionMode
+            let previousPartial = entry.archive.partial
+            let previousComplete = entry.archive.complete
+            let previousCoverage = entry.archive.coverage
 
-        entry.archive.schemaVersion = max(3, entry.archive.schemaVersion)
-        entry.archive.recognitionMode = mode
+            let mutated = Self.applyRecordControlsMutation(to: &entry.archive, at: time, mode: mode, options: options, newObserver: newObserver)
+            let archiveChanged = isNew || !entry.persistedOnDisk || mutated
+                || entry.archive.schemaVersion != previousSchema
+                || entry.archive.recognitionMode != previousMode
+                || entry.archive.coverage != previousCoverage
+                || entry.archive.partial != previousPartial
+                || entry.archive.complete != previousComplete
+
+            if !archiveChanged {
+                if flushImmediately && entry.dirty {
+                    try flushKeyLocked(key, sessionID: sessionID)
+                }
+                return
+            }
+
+            entry.archive.updateRevision += 1
+            entry.dirty = true
+            entry.recordPending(.recordControls(time: time, mode: mode, options: options, newObserver: newObserver))
+            commitEntry(entry, for: key)
+
+            let structuralChange = flushImmediately || isNew || !entry.persistedOnDisk || newObserver
+                || mode != previousMode
+                || entry.archive.coverage.count != previousCoverage.count
+                || entry.archive.partial != previousPartial
+                || entry.archive.complete != previousComplete
+            if structuralChange {
+                try flushKeyLocked(key, sessionID: sessionID)
+            } else {
+                try scheduleThrottledFlushLocked(for: key, sessionID: sessionID)
+            }
+        }
+    }
+
+    @discardableResult
+    private static func applyRecordControlsMutation(to archive: inout LiveCaptionArchive, at time: Double, mode: RecognitionMode, options: SubtitleOptions, newObserver: Bool) -> Bool {
+        var changed = false
+        let newSchema = max(3, archive.schemaVersion)
+        if archive.schemaVersion != newSchema { archive.schemaVersion = newSchema; changed = true }
+        if archive.recognitionMode != mode { archive.recognitionMode = mode; changed = true }
         for source in mode.sources {
             for feature in ["transcription", "translation"] {
                 let enabled = feature == "transcription" ? options.transcription : options.translation
                 let state = enabled ? "enabled" : "disabled"
                 let target = feature == "translation" ? options.targetLanguage : nil
-                if let last = entry.archive.coverage.lastIndex(where: { $0.source == source && $0.feature == feature }) {
-                    guard time >= entry.archive.coverage[last].end else { continue }
-                    if newObserver, time > entry.archive.coverage[last].end {
-                        entry.archive.coverage.append(CaptionCoverage(id: UUID().uuidString.lowercased(), start: entry.archive.coverage[last].end, end: time, source: source, feature: feature, state: "unknown", targetLanguage: nil))
-                        entry.archive.coverage.append(CaptionCoverage(id: UUID().uuidString.lowercased(), start: time, end: time, source: source, feature: feature, state: state, targetLanguage: target))
+                if let last = archive.coverage.lastIndex(where: { $0.source == source && $0.feature == feature }) {
+                    guard time >= archive.coverage[last].end else { continue }
+                    if newObserver, time > archive.coverage[last].end {
+                        archive.coverage.append(CaptionCoverage(id: UUID().uuidString.lowercased(), start: archive.coverage[last].end, end: time, source: source, feature: feature, state: "unknown", targetLanguage: nil))
+                        archive.coverage.append(CaptionCoverage(id: UUID().uuidString.lowercased(), start: time, end: time, source: source, feature: feature, state: state, targetLanguage: target))
+                        changed = true
                         continue
                     }
-                    entry.archive.coverage[last].end = time
-                    if entry.archive.coverage[last].state == state && entry.archive.coverage[last].targetLanguage == target { continue }
+                    if archive.coverage[last].end != time {
+                        archive.coverage[last].end = time
+                        changed = true
+                    }
+                    if archive.coverage[last].state == state && archive.coverage[last].targetLanguage == target { continue }
                 } else if time > 0 {
-                    entry.archive.coverage.append(CaptionCoverage(id: UUID().uuidString.lowercased(), start: 0, end: time, source: source, feature: feature, state: "unknown", targetLanguage: nil))
+                    archive.coverage.append(CaptionCoverage(id: UUID().uuidString.lowercased(), start: 0, end: time, source: source, feature: feature, state: "unknown", targetLanguage: nil))
+                    changed = true
                 }
-                entry.archive.coverage.append(CaptionCoverage(id: UUID().uuidString.lowercased(), start: time, end: time, source: source, feature: feature, state: state, targetLanguage: target))
+                archive.coverage.append(CaptionCoverage(id: UUID().uuidString.lowercased(), start: time, end: time, source: source, feature: feature, state: state, targetLanguage: target))
+                changed = true
             }
         }
-        entry.archive.updateRevision += 1
-        entry.archive.partial = entry.archive.partial || entry.archive.hasCoverageGaps
-        if entry.archive.partial { entry.archive.complete = false }
-        entry.dirty = true
-        commitEntry(entry, for: key)
-
-        let structuralChange = flushImmediately || isNew || !entry.persistedOnDisk || newObserver
-            || mode != previousMode
-            || entry.archive.coverage.count != previousCoverageCount
-            || entry.archive.partial != previousPartial
-            || entry.archive.complete != previousComplete
-        if structuralChange {
-            try flushKey(key)
-        } else {
-            try scheduleThrottledFlush(for: key)
-        }
+        let nextPartial = archive.partial || archive.hasCoverageGaps
+        if archive.partial != nextPartial { archive.partial = nextPartial; changed = true }
+        if archive.partial, archive.complete { archive.complete = false; changed = true }
+        return changed
     }
 
     func updateConnection(_ sessionID: String, mode: RecognitionMode, connection: CaptionConnection, segments: [LiveCaptionSegment], observations: [CaptionRecognitionObservation] = [], translationInputs: [LiveCaptionSegment] = [], options: SubtitleOptions? = nil, runID: String = "") throws -> LiveCaptionArchive {
         let key = try normalizedID(sessionID)
-        let (entry, isNew) = try loadOrCreateEntry(sessionID)
-        if let sealed = entry.archive.connections.first(where: { $0.id == connection.id }),
-           ["completed", "cancelled", "failed"].contains(sealed.state),
-           !["completed", "cancelled", "failed"].contains(connection.state) {
-            return entry.archive
-        }
-        if entry.archive.translationSealedRuns.contains(runID) { return entry.archive }
-
-        // Incremental O(incoming) validation of incoming segments and observations.
-        var incomingIDs: Set<String> = []
-        incomingIDs.reserveCapacity(segments.count)
-        for segment in segments {
-            guard incomingIDs.insert(segment.id).inserted,
-                  Self.isValidSegment(segment) else {
-                throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
+        return try withSessionLock(sessionID, shared: false, createDirectory: true) {
+            let (entry, isNew) = try loadOrCreateEntryLocked(sessionID)
+            if let sealed = entry.archive.connections.first(where: { $0.id == connection.id }),
+               ["completed", "cancelled", "failed"].contains(sealed.state),
+               !["completed", "cancelled", "failed"].contains(connection.state) {
+                return entry.archive
             }
-        }
-        var newObservations: [CaptionRecognitionObservation] = []
-        if !observations.isEmpty {
-            var batchIDs: Set<String> = []
-            for obs in observations {
-                guard Self.isValidObservation(obs) else {
+            if entry.archive.translationSealedRuns.contains(runID) { return entry.archive }
+
+            // Incremental O(incoming) validation of incoming segments and observations.
+            var incomingIDs: Set<String> = []
+            incomingIDs.reserveCapacity(segments.count)
+            for segment in segments {
+                guard incomingIDs.insert(segment.id).inserted,
+                      Self.isValidSegment(segment) else {
                     throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
                 }
-                if !entry.observationIDs.contains(obs.id), batchIDs.insert(obs.id).inserted {
-                    newObservations.append(obs)
+            }
+            var newObservations: [CaptionRecognitionObservation] = []
+            if !observations.isEmpty {
+                var batchIDs: Set<String> = []
+                for obs in observations {
+                    guard Self.isValidObservation(obs) else {
+                        throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
+                    }
+                    if !entry.observationIDs.contains(obs.id), batchIDs.insert(obs.id).inserted {
+                        newObservations.append(obs)
+                    }
+                }
+                guard entry.archive.recognitionObservations.count + newObservations.count <= 60_000 else {
+                    throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
                 }
             }
-            guard entry.archive.recognitionObservations.count + newObservations.count <= 60_000 else {
-                throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
-            }
-        }
 
-        // Preserve existing translation text and detect newly finalized/changed final segments.
-        var hasNewFinalSegment = false
-        var mergedIncoming: [LiveCaptionSegment] = []
-        mergedIncoming.reserveCapacity(segments.count)
-        for raw in segments {
-            var segment = raw
-            if let old = entry.segmentByID[segment.id] {
-                if old.translation?.targetLanguage == segment.translation?.targetLanguage {
-                    segment.translation?.text = old.translation?.text
-                }
-                if segment.final && (!old.final || old.revision != segment.revision || old.text != segment.text) {
+            // Preserve existing translation text and detect newly finalized/changed final segments.
+            var hasNewFinalSegment = false
+            var mergedIncoming: [LiveCaptionSegment] = []
+            mergedIncoming.reserveCapacity(segments.count)
+            for raw in segments {
+                var segment = raw
+                if let old = entry.segmentByID[segment.id] {
+                    if old.translation?.targetLanguage == segment.translation?.targetLanguage {
+                        segment.translation?.text = old.translation?.text
+                    }
+                    if segment.final && (!old.final || old.revision != segment.revision || old.text != segment.text) {
+                        hasNewFinalSegment = true
+                    }
+                } else if segment.final {
                     hasNewFinalSegment = true
                 }
-            } else if segment.final {
-                hasNewFinalSegment = true
+                mergedIncoming.append(segment)
             }
-            mergedIncoming.append(segment)
-        }
 
-        // Keep segments from other connections and verify cross-connection ID uniqueness.
-        var otherCount = 0
-        for existing in entry.archive.segments where existing.connectionID != connection.id {
-            if incomingIDs.contains(existing.id) {
-                throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
-            }
-            otherCount += 1
-        }
-        guard otherCount + mergedIncoming.count <= 20_000 else {
-            throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
-        }
-
-        // Validate glossary/translation inputs before mutating state.
-        let glossary: [String: String]
-        if let options, options.translation, !translationInputs.isEmpty {
-            for input in translationInputs {
-                guard input.text.utf8.count <= 65536 else {
+            // Keep segments from other connections and verify cross-connection ID uniqueness.
+            var otherCount = 0
+            for existing in entry.archive.segments where existing.connectionID != connection.id {
+                if incomingIDs.contains(existing.id) {
                     throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
                 }
+                otherCount += 1
             }
-            glossary = try ConfirmedTermStore().effective(recordingID: sessionID).glossary(target: options.targetLanguage)
-        } else {
-            glossary = [:]
-        }
-
-        // Append new observations to append-only JSONL sidecar first (O(1) append).
-        if !newObservations.isEmpty {
-            let sidecarRecords = newObservations.map { ObservationSidecarEntry(kind: .observation, observation: $0) }
-            try appendSidecarEntries(sidecarRecords, sessionID: sessionID, entry: entry)
-        }
-
-        let previousConnection = entry.archive.connections.first(where: { $0.id == connection.id })
-        let previousComplete = entry.archive.complete
-        let previousPartial = entry.archive.partial
-        let previousMessage = entry.archive.message
-
-        entry.archive.schemaVersion = max(3, entry.archive.schemaVersion)
-        entry.archive.recognitionMode = mode
-
-        if otherCount == 0 {
-            entry.archive.segments = mergedIncoming
-        } else {
-            entry.archive.segments.removeAll { $0.connectionID == connection.id }
-            entry.archive.segments.append(contentsOf: mergedIncoming)
-        }
-        if !Self.areSegmentsSorted(entry.archive.segments) {
-            entry.archive.segments.sort { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }
-        }
-        if let index = entry.archive.connections.firstIndex(where: { $0.id == connection.id }) {
-            entry.archive.connections[index] = connection
-        } else {
-            entry.archive.connections.append(connection)
-        }
-
-        if !newObservations.isEmpty {
-            for obs in newObservations {
-                let idx = entry.archive.recognitionObservations.count
-                entry.archive.recognitionObservations.append(obs)
-                entry.observationIDs.insert(obs.id)
-                entry.syncedObservationIDs.insert(obs.id)
-                entry.observationIndicesByKey[ObservationLookupKey(segmentID: obs.segmentID, revision: obs.revision), default: []].append(idx)
-            }
-        }
-
-        if let options, options.translation {
-            entry.archive.schemaVersion = 3
-            entry.archive.enqueueTranslations(translationInputs, options: options, runID: runID, glossary: glossary)
-            guard entry.archive.translationJobs.count <= 60_000 else {
+            guard otherCount + mergedIncoming.count <= 20_000 else {
                 throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
             }
+
+            // Validate glossary/translation inputs before mutating state.
+            let glossary: [String: String]
+            if let options, options.translation, !translationInputs.isEmpty {
+                for input in translationInputs {
+                    guard input.text.utf8.count <= 65536 else {
+                        throw TranscriptionFailure("实时字幕文件与录音不匹配或时间无效。")
+                    }
+                }
+                glossary = try ConfirmedTermStore().effective(recordingID: sessionID).glossary(target: options.targetLanguage)
+            } else {
+                glossary = [:]
+            }
+
+            // Append new observations to append-only JSONL sidecar first (O(1) append under session lock).
+            if !newObservations.isEmpty {
+                let sidecarRecords = newObservations.map { ObservationSidecarEntry(kind: .observation, observation: $0) }
+                try appendSidecarEntriesLocked(sidecarRecords, sessionID: sessionID, entry: entry)
+            }
+
+            let previousConnection = entry.archive.connections.first(where: { $0.id == connection.id })
+            let previousComplete = entry.archive.complete
+            let previousPartial = entry.archive.partial
+            let previousMessage = entry.archive.message
+
+            entry.archive.schemaVersion = max(3, entry.archive.schemaVersion)
+            entry.archive.recognitionMode = mode
+
+            if otherCount == 0 {
+                entry.archive.segments = mergedIncoming
+            } else {
+                entry.archive.segments.removeAll { $0.connectionID == connection.id }
+                entry.archive.segments.append(contentsOf: mergedIncoming)
+            }
+            if !Self.areSegmentsSorted(entry.archive.segments) {
+                entry.archive.segments.sort { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }
+            }
+            if let index = entry.archive.connections.firstIndex(where: { $0.id == connection.id }) {
+                entry.archive.connections[index] = connection
+            } else {
+                entry.archive.connections.append(connection)
+            }
+
+            if !newObservations.isEmpty {
+                for obs in newObservations {
+                    let idx = entry.archive.recognitionObservations.count
+                    entry.archive.recognitionObservations.append(obs)
+                    entry.observationIDs.insert(obs.id)
+                    entry.syncedObservationIDs.insert(obs.id)
+                    entry.observationIndicesByKey[ObservationLookupKey(segmentID: obs.segmentID, revision: obs.revision), default: []].append(idx)
+                }
+            }
+
+            if let options, options.translation {
+                entry.archive.schemaVersion = 3
+                entry.archive.enqueueTranslations(translationInputs, options: options, runID: runID, glossary: glossary)
+                guard entry.archive.translationJobs.count <= 60_000 else {
+                    throw TranscriptionFailure("实时字幕已达到单次文本上限，已有归档已保留。")
+                }
+            }
+            if !entry.archive.translationJobs.isEmpty {
+                entry.archive.projectTranslations()
+            }
+            entry.archive.refreshCompletion()
+            entry.archive.updateRevision += 1
+
+            // Keep segmentByID synchronized with current segments.
+            entry.segmentByID.removeAll(keepingCapacity: true)
+            for segment in entry.archive.segments { entry.segmentByID[segment.id] = segment }
+
+            entry.dirty = true
+            entry.recordPending(.updateConnection(
+                mode: mode,
+                connection: connection,
+                segments: segments,
+                translationInputs: translationInputs,
+                options: options,
+                runID: runID
+            ))
+            commitEntry(entry, for: key)
+
+            let connectionChanged = previousConnection == nil
+                || previousConnection?.state != connection.state
+                || previousConnection?.complete != connection.complete
+                || ["completed", "cancelled", "failed"].contains(connection.state)
+            let completionStateChanged = entry.archive.complete != previousComplete
+                || entry.archive.partial != previousPartial
+                || entry.archive.message != previousMessage
+            let shouldFlushImmediately = isNew || !entry.persistedOnDisk || hasNewFinalSegment || connectionChanged || completionStateChanged
+
+            if shouldFlushImmediately {
+                try flushKeyLocked(key, sessionID: sessionID)
+            } else {
+                try scheduleThrottledFlushLocked(for: key, sessionID: sessionID)
+            }
+            return entry.archive
         }
-        if !entry.archive.translationJobs.isEmpty {
-            entry.archive.projectTranslations()
-        }
-        entry.archive.refreshCompletion()
-        entry.archive.updateRevision += 1
-
-        // Keep segmentByID synchronized with current segments.
-        entry.segmentByID.removeAll(keepingCapacity: true)
-        for segment in entry.archive.segments { entry.segmentByID[segment.id] = segment }
-
-        entry.dirty = true
-        commitEntry(entry, for: key)
-
-        let connectionChanged = previousConnection == nil
-            || previousConnection?.state != connection.state
-            || previousConnection?.complete != connection.complete
-            || ["completed", "cancelled", "failed"].contains(connection.state)
-        let completionStateChanged = entry.archive.complete != previousComplete
-            || entry.archive.partial != previousPartial
-            || entry.archive.message != previousMessage
-        let shouldFlushImmediately = isNew || !entry.persistedOnDisk || hasNewFinalSegment || connectionChanged || completionStateChanged
-
-        if shouldFlushImmediately {
-            try flushKey(key)
-        } else {
-            try scheduleThrottledFlush(for: key)
-        }
-        return entry.archive
     }
 
-    func flushEntryImmediately(_ sessionID: String) throws {
+    private func replayPendingMutationsLocked(_ mutations: [PendingCaptionMutation], into entry: CachedSession, sessionID: String) throws {
+        for mutation in mutations {
+            switch mutation {
+            case let .recordControls(time, mode, options, newObserver):
+                let mutated = Self.applyRecordControlsMutation(to: &entry.archive, at: time, mode: mode, options: options, newObserver: newObserver)
+                if mutated {
+                    entry.archive.updateRevision += 1
+                }
+            case let .updateConnection(mode, connection, segments, translationInputs, options, runID):
+                if let sealed = entry.archive.connections.first(where: { $0.id == connection.id }),
+                   ["completed", "cancelled", "failed"].contains(sealed.state),
+                   !["completed", "cancelled", "failed"].contains(connection.state) {
+                    continue
+                }
+                if entry.archive.translationSealedRuns.contains(runID) { continue }
+
+                let incomingIDs = Set(segments.map(\.id))
+                var mergedIncoming: [LiveCaptionSegment] = []
+                mergedIncoming.reserveCapacity(segments.count)
+                for raw in segments {
+                    var segment = raw
+                    if let existing = entry.segmentByID[segment.id] {
+                        if existing.connectionID != connection.id { continue }
+                        if (existing.final && !segment.final) || existing.revision > segment.revision {
+                            mergedIncoming.append(existing)
+                            continue
+                        }
+                        if existing.translation?.targetLanguage == segment.translation?.targetLanguage {
+                            segment.translation?.text = existing.translation?.text
+                        }
+                    }
+                    mergedIncoming.append(segment)
+                }
+                // Preserve any finalized segments on disk for the same connection that aren't in the stale pending draft.
+                for existing in entry.archive.segments where existing.connectionID == connection.id && existing.final && !incomingIDs.contains(existing.id) {
+                    mergedIncoming.append(existing)
+                }
+
+                var updatedSegments = entry.archive.segments.filter { $0.connectionID != connection.id }
+                updatedSegments.append(contentsOf: mergedIncoming)
+                guard updatedSegments.count <= 20_000 else { continue }
+                if !Self.areSegmentsSorted(updatedSegments) {
+                    updatedSegments.sort { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }
+                }
+                entry.archive.schemaVersion = max(3, entry.archive.schemaVersion)
+                entry.archive.recognitionMode = mode
+                entry.archive.segments = updatedSegments
+                if let index = entry.archive.connections.firstIndex(where: { $0.id == connection.id }) {
+                    entry.archive.connections[index] = connection
+                } else {
+                    entry.archive.connections.append(connection)
+                }
+                if let options, options.translation, !translationInputs.isEmpty {
+                    entry.archive.schemaVersion = 3
+                    let glossary = (try? ConfirmedTermStore().effective(recordingID: sessionID).glossary(target: options.targetLanguage)) ?? [:]
+                    entry.archive.enqueueTranslations(translationInputs, options: options, runID: runID, glossary: glossary)
+                }
+                if !entry.archive.translationJobs.isEmpty {
+                    entry.archive.projectTranslations()
+                }
+                entry.archive.refreshCompletion()
+                entry.archive.updateRevision += 1
+                entry.segmentByID.removeAll(keepingCapacity: true)
+                for segment in entry.archive.segments { entry.segmentByID[segment.id] = segment }
+            case let .translationAck(jobID, attemptID, producerID, uptime, date):
+                if let jobIndex = entry.archive.translationJobs.firstIndex(where: { $0.id == jobID }),
+                   let attemptIndex = entry.archive.translationJobs[jobIndex].attempts.lastIndex(where: { $0.id == attemptID }) {
+                    let item = entry.archive.translationJobs[jobIndex].attempts[attemptIndex]
+                    if item.producerID == producerID, item.displayedUptime == nil,
+                       let received = item.receivedUptime, uptime >= received {
+                        entry.archive.translationJobs[jobIndex].attempts[attemptIndex].displayedUptime = uptime
+                        entry.archive.translationJobs[jobIndex].attempts[attemptIndex].displayedAt = date
+                    }
+                }
+            }
+        }
+        entry.rebuildIndices()
+    }
+
+    func flushEntryImmediatelyLocked(_ sessionID: String) throws {
         let key = try normalizedID(sessionID)
-        try flushKey(key)
+        try flushKeyLocked(key, sessionID: sessionID)
     }
 
-    func markDirtyAndScheduleFlush(_ sessionID: String) throws {
+    func markDirtyAndScheduleFlushLocked(_ sessionID: String) throws {
         let key = try normalizedID(sessionID)
         cache[key]?.dirty = true
-        try scheduleThrottledFlush(for: key)
+        try scheduleThrottledFlushLocked(for: key, sessionID: sessionID)
     }
 
-    func appendSidecarEntries(_ entries: [ObservationSidecarEntry], sessionID: String, entry: CachedSession) throws {
+    func ensureScheduledFlushTask(for sessionID: String) {
+        guard let key = try? normalizedID(sessionID), let entry = cache[key], entry.dirty, flushTasks[key] == nil else { return }
+        scheduleRetryFlushTask(for: key)
+    }
+
+    private nonisolated static func preadAll(fd: Int32, offset: Int64, length: Int) throws -> Data {
+        var data = Data(count: length)
+        var totalRead = 0
+        try data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            while totalRead < length {
+                let n = Darwin.pread(fd, base.advanced(by: totalRead), length - totalRead, off_t(offset + Int64(totalRead)))
+                if n < 0 && errno == EINTR { continue }
+                guard n >= 0 else {
+                    throw TranscriptionFailure("无法读取实时字幕观测文件（\(String(cString: strerror(errno)))）。")
+                }
+                if n == 0 { break }
+                totalRead += n
+            }
+        }
+        if totalRead < length {
+            data.removeSubrange(totalRead..<length)
+        }
+        return data
+    }
+
+    private nonisolated static func inspectSidecarTailLocked(fd: Int32) throws -> (fileSize: Int64, truncateOffset: Int64?, endsWithNewline: Bool) {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            throw TranscriptionFailure("无法检查实时字幕观测文件状态（\(String(cString: strerror(errno)))）。")
+        }
+        let fileSize = Int64(info.st_size)
+        guard fileSize > 0 else { return (0, nil, true) }
+
+        var windowSize = min(fileSize, Int64(4096))
+        var lineAbsStart: Int64 = 0
+        var lineData = Data()
+        var endsWithNewline = true
+
+        while true {
+            let windowStart = fileSize - windowSize
+            let buf = try preadAll(fd: fd, offset: windowStart, length: Int(windowSize))
+            guard !buf.isEmpty else { return (0, nil, true) }
+            endsWithNewline = (buf.last == 0x0A)
+
+            var lineEnd = buf.count
+            while lineEnd > 0 && buf[lineEnd - 1] == 0x0A {
+                lineEnd -= 1
+            }
+            if lineEnd == 0 {
+                if windowStart == 0 {
+                    return (fileSize, nil, true)
+                }
+                windowSize = min(fileSize, windowSize * 2)
+                continue
+            }
+
+            var lineStartInBuf: Int? = nil
+            var idx = lineEnd - 1
+            while true {
+                if buf[idx] == 0x0A {
+                    lineStartInBuf = idx + 1
+                    break
+                }
+                if idx == 0 { break }
+                idx -= 1
+            }
+
+            if let foundStart = lineStartInBuf {
+                lineAbsStart = windowStart + Int64(foundStart)
+                lineData = buf.subdata(in: foundStart..<lineEnd)
+                break
+            } else if windowStart == 0 {
+                lineAbsStart = 0
+                lineData = buf.subdata(in: 0..<lineEnd)
+                break
+            } else {
+                windowSize = min(fileSize, windowSize * 2)
+            }
+        }
+
+        if (try? JSONDecoder().decode(ObservationSidecarEntry.self, from: lineData)) != nil {
+            return (fileSize, nil, endsWithNewline)
+        }
+        return (fileSize, lineAbsStart, true)
+    }
+
+    func appendSidecarEntriesLocked(_ entries: [ObservationSidecarEntry], sessionID: String, entry: CachedSession) throws {
         guard !entries.isEmpty else { return }
         try ensureDirectory()
+        let path = try sidecarFile(sessionID)
+        let fd = open(path.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw TranscriptionFailure("无法写入实时字幕观测文件（\(String(cString: strerror(errno)))）。")
+        }
+        defer { close(fd) }
+        _ = fchmod(fd, 0o600)
+
+        let tail = try Self.inspectSidecarTailLocked(fd: fd)
+        let validEndOffset: Int64
+        if let truncateOffset = tail.truncateOffset {
+            guard ftruncate(fd, off_t(truncateOffset)) == 0 else {
+                throw TranscriptionFailure("无法修复实时字幕观测文件尾行。")
+            }
+            validEndOffset = truncateOffset
+        } else {
+            validEndOffset = tail.fileSize
+        }
+
         let encoder = JSONEncoder()
         var payload = Data()
         payload.reserveCapacity(entries.count * 256)
-        if !entry.sidecarEndsWithNewline && entry.sidecarTruncateOffset == nil {
+        if !tail.endsWithNewline && tail.truncateOffset == nil {
             payload.append(0x0A)
         }
         for item in entries {
             payload.append(try encoder.encode(item))
             payload.append(0x0A)
         }
-        let path = try sidecarFile(sessionID)
-        let fd = open(path.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw TranscriptionFailure("无法写入实时字幕观测文件（\(String(cString: strerror(errno)))）。")
-        }
-        defer { close(fd) }
-        _ = fchmod(fd, 0o600)
-        if let truncateOffset = entry.sidecarTruncateOffset {
-            guard ftruncate(fd, off_t(truncateOffset)) == 0 else {
-                throw TranscriptionFailure("无法修复实时字幕观测文件尾行。")
-            }
-        }
-        guard lseek(fd, 0, SEEK_END) >= 0 else {
+
+        guard lseek(fd, off_t(validEndOffset), SEEK_SET) >= 0 else {
             throw TranscriptionFailure("无法定位实时字幕观测文件末尾。")
         }
-        try payload.withUnsafeBytes { raw in
-            var offset = 0
-            while offset < raw.count {
-                let written = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
-                if written < 0 && errno == EINTR { continue }
-                guard written > 0 else {
-                    throw TranscriptionFailure("无法写入实时字幕观测文件（\(String(cString: strerror(errno)))）。")
+        do {
+            try payload.withUnsafeBytes { raw in
+                var offset = 0
+                while offset < raw.count {
+                    let written = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                    if written < 0 && errno == EINTR { continue }
+                    guard written > 0 else {
+                        throw TranscriptionFailure("无法写入实时字幕观测文件（\(String(cString: strerror(errno)))）。")
+                    }
+                    offset += written
                 }
-                offset += written
             }
+        } catch {
+            // Roll back any partial bytes written so the tail stays valid; next write will also re-inspect the tail under lock.
+            _ = ftruncate(fd, off_t(validEndOffset))
+            var afterErrorInfo = stat()
+            if fstat(fd, &afterErrorInfo) == 0 {
+                entry.diskState.sidecar = DiskFileIdentity.from(afterErrorInfo)
+            }
+            throw error
         }
-        entry.sidecarTruncateOffset = nil
-        entry.sidecarEndsWithNewline = true
+
+        var afterInfo = stat()
+        if fstat(fd, &afterInfo) == 0 {
+            entry.diskState.sidecar = DiskFileIdentity.from(afterInfo)
+        } else {
+            entry.diskState.sidecar = DiskFileIdentity.of(path)
+        }
         persistedBytesWritten += Int64(payload.count)
         sidecarAppendCount += 1
     }
 
-    private func flushKey(_ key: String) throws {
-        guard let entry = cache[key], entry.dirty else { return }
-        entry.flushTask?.cancel()
-        entry.flushTask = nil
+    private func flushKeyLocked(_ key: String, sessionID: String) throws {
+        // Ensure we never overwrite newer disk data written by another LiveCaptionStore instance.
+        guard let entry = try loadEntryLocked(sessionID), entry.dirty else { return }
 
         // Migrate any unsynced legacy inline observations to sidecar before stripping them from main JSON.
         if entry.hasUnsyncedLegacyInlineObservations {
             let unsynced = entry.archive.recognitionObservations.filter { !entry.syncedObservationIDs.contains($0.id) }
             if !unsynced.isEmpty {
                 let records = unsynced.map { ObservationSidecarEntry(kind: .observation, observation: $0) }
-                try appendSidecarEntries(records, sessionID: entry.archive.sessionID, entry: entry)
+                try appendSidecarEntriesLocked(records, sessionID: entry.archive.sessionID, entry: entry)
                 for obs in unsynced { entry.syncedObservationIDs.insert(obs.id) }
             }
             entry.hasUnsyncedLegacyInlineObservations = false
@@ -656,43 +1061,74 @@ public actor LiveCaptionStore {
         try data.write(to: path, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
 
+        flushTasks.removeValue(forKey: key)?.cancel()
         entry.dirty = false
+        entry.pendingMutations.removeAll(keepingCapacity: true)
         entry.persistedOnDisk = true
+        entry.diskState.main = DiskFileIdentity.of(path)
         entry.lastFlushedAt = .now
         persistedBytesWritten += Int64(data.count)
         mainJSONWriteCount += 1
+        clearScheduledFlushError(for: key)
     }
 
-    private func scheduleThrottledFlush(for key: String) throws {
+    private func scheduleThrottledFlushLocked(for key: String, sessionID: String) throws {
         guard let entry = cache[key], entry.dirty else { return }
         let now = ContinuousClock.now
         if let last = entry.lastFlushedAt {
             let elapsed = last.duration(to: now)
             if elapsed >= flushInterval {
-                try flushKey(key)
+                try flushKeyLocked(key, sessionID: sessionID)
                 return
             }
-            if entry.flushTask == nil {
+            if flushTasks[key] == nil {
                 let remaining = flushInterval - elapsed
-                entry.flushTask = Task { [weak self] in
+                flushTasks[key] = Task { [weak self] in
                     try? await Task.sleep(for: remaining)
                     guard !Task.isCancelled else { return }
                     await self?.performScheduledFlush(key)
                 }
             }
         } else {
-            try flushKey(key)
+            try flushKeyLocked(key, sessionID: sessionID)
+        }
+    }
+
+    private func scheduleRetryFlushTask(for key: String) {
+        guard flushTasks[key] == nil else { return }
+        let delay = flushInterval
+        flushTasks[key] = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await self?.performScheduledFlush(key)
+        }
+    }
+
+    private func clearScheduledFlushError(for key: String) {
+        scheduledFlushErrors.removeValue(forKey: key)
+        if scheduledFlushErrors.isEmpty {
+            lastScheduledFlushError = nil
         }
     }
 
     private func performScheduledFlush(_ key: String) {
-        guard let entry = cache[key] else { return }
-        entry.flushTask = nil
-        guard entry.dirty else { return }
-        try? flushKey(key)
+        flushTasks.removeValue(forKey: key)
+        guard let entry = cache[key], entry.dirty else { return }
+        let sessionID = entry.archive.sessionID
+        do {
+            try withSessionLock(sessionID, shared: false, createDirectory: true) {
+                try flushKeyLocked(key, sessionID: sessionID)
+            }
+        } catch {
+            scheduledFlushErrors[key] = error.localizedDescription
+            lastScheduledFlushError = error.localizedDescription
+            if let current = cache[key], current.dirty {
+                scheduleRetryFlushTask(for: key)
+            }
+        }
     }
 
-    private func ensureDirectory() throws {
+    private nonisolated func ensureDirectory() throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     }
 
@@ -745,7 +1181,7 @@ public actor LiveCaptionStore {
         }
     }
 
-    private nonisolated func normalizedID(_ sessionID: String) throws -> String {
+    nonisolated func normalizedID(_ sessionID: String) throws -> String {
         guard let id = UUID(uuidString: sessionID) else { throw TranscriptionFailure("实时字幕的录音标识无效。") }
         return id.uuidString.lowercased()
     }
@@ -756,5 +1192,9 @@ public actor LiveCaptionStore {
 
     nonisolated func sidecarFile(_ sessionID: String) throws -> URL {
         try directory.appendingPathComponent(normalizedID(sessionID) + ".observations.jsonl")
+    }
+
+    private nonisolated func lockFile(_ sessionID: String) throws -> URL {
+        try directory.appendingPathComponent(normalizedID(sessionID) + ".lock")
     }
 }

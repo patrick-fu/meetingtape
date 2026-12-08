@@ -378,3 +378,204 @@ private func posixPermissions(of url: URL) throws -> Int {
     #expect(group.finalDisplaySeconds.n == totalSegments)
     #expect(group.presentationSeconds.n == totalObservations)
 }
+
+
+@Test func multiInstanceLiveCaptionStoreMergesInsteadOfOverwritingCommittedFinals() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-multi-store-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let storeA = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeB = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    var options = SubtitleOptions()
+    options.transcription = true
+    options.translation = false
+
+    // Scenario 1: B caches initial archive, A commits a final segment, B updates coverage and flushes.
+    try await storeB.recordControls(sessionID, at: 0, mode: .merged, options: options)
+    _ = try await storeB.load(sessionID)
+
+    let conn = CaptionConnection(id: "conn-a", source: .merged, start: 0, end: 5, complete: false, state: "running", provider: .doubao)
+    let seg1 = LiveCaptionSegment(id: "seg-final-1", start: 0, end: 5, text: "实例 A 已提交定稿一", final: true, source: .merged, connectionID: "conn-a", revision: 1)
+    let afterA1 = try await storeA.updateConnection(sessionID, mode: .merged, connection: conn, segments: [seg1])
+    #expect(afterA1.segments.count == 1)
+
+    try await storeB.recordControls(sessionID, at: 10, mode: .merged, options: options, newObserver: false, flushImmediately: true)
+    let onDisk1 = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(onDisk1.segments.count == 1)
+    #expect(onDisk1.segments.first?.id == "seg-final-1")
+    #expect(onDisk1.segments.first?.final == true)
+    #expect(onDisk1.coverage.first?.end == 10)
+    #expect(onDisk1.updateRevision > afterA1.updateRevision)
+
+    // Scenario 2: B has a dirty throttled coverage update while A commits a second final segment, then B flushes.
+    try await storeB.recordControls(sessionID, at: 15, mode: .merged, options: options, newObserver: false, flushImmediately: false)
+    let seg2 = LiveCaptionSegment(id: "seg-final-2", start: 5, end: 12, text: "实例 A 已提交定稿二", final: true, source: .merged, connectionID: "conn-a", revision: 1)
+    let afterA2 = try await storeA.updateConnection(sessionID, mode: .merged, connection: conn, segments: [seg1, seg2])
+    #expect(afterA2.segments.count == 2)
+
+    try await storeB.flush(sessionID)
+    let onDisk2 = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(onDisk2.segments.map(\.id) == ["seg-final-1", "seg-final-2"])
+    #expect(onDisk2.coverage.first?.end == 15)
+    #expect(onDisk2.updateRevision > afterA2.updateRevision)
+}
+
+@Test func concurrentSidecarTruncationRepairPreservesAllAppendedObservations() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-sidecar-race-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let seedStore = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let connA = CaptionConnection(id: "conn-a", source: .merged, start: 0, end: 3, complete: false, state: "running", provider: .doubao)
+    let segA = LiveCaptionSegment(id: "seg-a", start: 0, end: 3, text: "原始观测 A", final: true, connectionID: "conn-a", revision: 1)
+    let obsA = CaptionRecognitionObservation(id: "obs-a", producerID: CaptionObservationClock.producerID, connectionID: "conn-a", segmentID: "seg-a", revision: 1, source: .merged, provider: .doubao, first: true, final: true, start: 0, end: 3, audioReadUptime: 10, receivedUptime: 10.5, receivedAt: Date())
+    _ = try await seedStore.updateConnection(sessionID, mode: .merged, connection: connA, segments: [segA], observations: [obsA])
+
+    // Append a truncated tail line simulating mid-write crash.
+    let sidecarPath = root.appendingPathComponent(sessionID + ".observations.jsonl")
+    let handle = try FileHandle(forWritingTo: sidecarPath)
+    try handle.seekToEnd()
+    try handle.write(contentsOf: Data("{\"kind\":\"obs\",\"observation\":{\"id\":\"corrupt".utf8))
+    try handle.close()
+
+    // Both B and C read the same truncated tail before either repairs it.
+    let storeB = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    let storeC = LiveCaptionStore(directory: root, flushInterval: .seconds(60))
+    #expect(try await storeB.load(sessionID)?.recognitionObservations.map(\.id) == ["obs-a"])
+    #expect(try await storeC.load(sessionID)?.recognitionObservations.map(\.id) == ["obs-a"])
+
+    // B repairs tail, appends obs-b + ack.
+    let connB = CaptionConnection(id: "conn-b", source: .merged, start: 3, end: 6, complete: false, state: "running", provider: .doubao)
+    let segB = LiveCaptionSegment(id: "seg-b", start: 3, end: 6, text: "实例 B 观测", final: true, connectionID: "conn-b", revision: 1)
+    let obsB = CaptionRecognitionObservation(id: "obs-b", producerID: CaptionObservationClock.producerID, connectionID: "conn-b", segmentID: "seg-b", revision: 1, source: .merged, provider: .doubao, first: true, final: true, start: 3, end: 6, audioReadUptime: 20, receivedUptime: 20.4, receivedAt: Date())
+    _ = try await storeB.updateConnection(sessionID, mode: .merged, connection: connB, segments: [segB], observations: [obsB])
+    #expect(try await storeB.acknowledgeDisplay(sessionID, segmentID: "seg-b", revision: 1, original: true, translation: false, at: Date(), uptime: 20.6))
+
+    // C subsequently appends obs-c + ack; must NOT truncate away B's valid entries.
+    let connC = CaptionConnection(id: "conn-c", source: .merged, start: 6, end: 9, complete: false, state: "running", provider: .doubao)
+    let segC = LiveCaptionSegment(id: "seg-c", start: 6, end: 9, text: "实例 C 观测", final: true, connectionID: "conn-c", revision: 1)
+    let obsC = CaptionRecognitionObservation(id: "obs-c", producerID: CaptionObservationClock.producerID, connectionID: "conn-c", segmentID: "seg-c", revision: 1, source: .merged, provider: .doubao, first: true, final: true, start: 6, end: 9, audioReadUptime: 30, receivedUptime: 30.3, receivedAt: Date())
+    _ = try await storeC.updateConnection(sessionID, mode: .merged, connection: connC, segments: [segC], observations: [obsC])
+    #expect(try await storeC.acknowledgeDisplay(sessionID, segmentID: "seg-c", revision: 1, original: true, translation: false, at: Date(), uptime: 30.5))
+
+    let reloaded = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(Set(reloaded.recognitionObservations.map(\.id)) == Set(["obs-a", "obs-b", "obs-c"]))
+    let loadedB = try #require(reloaded.recognitionObservations.first { $0.id == "obs-b" })
+    let loadedC = try #require(reloaded.recognitionObservations.first { $0.id == "obs-c" })
+    #expect(loadedB.displayedUptime == 20.6)
+    #expect(loadedC.displayedUptime == 30.5)
+    let stats = CaptionRunStatistics(archive: reloaded)
+    let group = try #require(stats.recognitionGroups.first { $0.provider == .doubao })
+    #expect(group.firstDisplaySeconds.n == 2)
+    #expect(group.finalDisplaySeconds.n == 2)
+}
+
+@Test func translationStartWriteFailurePreservesPriorDirtyStateAndScheduledFlushRetries() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-dirty-rollback-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        _ = chmod(root.path, 0o700)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let store = LiveCaptionStore(directory: root, flushInterval: .milliseconds(120))
+    var options = SubtitleOptions()
+    options.transcription = true
+    options.translation = true
+    options.targetLanguage = "en"
+
+    try await store.recordControls(sessionID, at: 0, mode: .merged, options: options)
+    let conn = CaptionConnection(id: "conn-1", source: .merged, start: 0, end: 5, complete: false, state: "running", provider: .doubao)
+    let seg = LiveCaptionSegment(id: "seg-1", start: 0, end: 5, text: "需要翻译的定稿", final: true, connectionID: "conn-1", revision: 1)
+    let runID = UUID().uuidString.lowercased()
+    let afterEnqueue = try await store.updateConnection(sessionID, mode: .merged, connection: conn, segments: [seg], translationInputs: [seg], options: options, runID: runID)
+    let jobID = try #require(afterEnqueue.translationJobs.first?.id)
+
+    // Make a throttled dirty change (coverage end = 12) that has not flushed yet.
+    try await store.recordControls(sessionID, at: 12, mode: .merged, options: options, newObserver: false, flushImmediately: false)
+    #expect(try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID)).coverage.first?.end == 0)
+
+    // Make directory read-only so atomic JSON replacement fails while existing .lock remains openable.
+    #expect(chmod(root.path, 0o500) == 0)
+
+    do {
+        _ = try await store.startTranslation(sessionID, id: jobID, runID: runID)
+        Issue.record("Expected startTranslation to throw on read-only directory")
+    } catch {
+        // Expected write failure.
+    }
+
+    // Job must be rolled back to .queued while prior dirty coverage (end = 12) stays intact.
+    let inMemoryAfterRollback = try #require(try await store.load(sessionID))
+    #expect(inMemoryAfterRollback.translationJobs.first?.state == .queued)
+    #expect(inMemoryAfterRollback.coverage.first?.end == 12)
+
+    // Scheduled background flush should surface error instead of silently swallowing it.
+    let clock = ContinuousClock()
+    let errorDeadline = clock.now.advanced(by: .seconds(2))
+    while await store.lastScheduledFlushError == nil && clock.now < errorDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(await store.lastScheduledFlushError != nil)
+
+    // Restore write permissions; scheduled retry (and/or flushAll) must persist the preserved dirty coverage!
+    #expect(chmod(root.path, 0o700) == 0)
+    let retryDeadline = clock.now.advanced(by: .seconds(2))
+    while clock.now < retryDeadline {
+        let onDisk = try? LiveCaptionStore(directory: root).readSnapshot(sessionID)
+        let pendingErr = await store.lastScheduledFlushError
+        if onDisk?.coverage.first?.end == 12 && pendingErr == nil {
+            break
+        }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try await store.flushAll()
+    let onDiskAfterRecovery = try #require(try LiveCaptionStore(directory: root).readSnapshot(sessionID))
+    #expect(onDiskAfterRecovery.coverage.first?.end == 12)
+    #expect(await store.lastScheduledFlushError == nil)
+}
+
+@Test func liveAudioReaderRejectsCorruptedMiddleSpanWithUnchangedEndpoints() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-reader-midspan-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    var snapshot = SessionSnapshot(recoveryPath: root.path)
+    snapshot.state = .recording
+    let writer = try RecoveryStore(directory: root, keepRaw: false, snapshot: snapshot)
+
+    for span in 0..<5 {
+        let startFrame = Int64(span * 1000)
+        try writer.append(stereo: Array(repeating: Float(0.2), count: 400), rawMicrophone: nil, at: startFrame)
+    }
+    snapshot.elapsedSeconds = 5000.0 / 48000.0
+    snapshot.committedSeconds = snapshot.elapsedSeconds
+    try writer.checkpoint(snapshot)
+
+    let reader = LiveAudioReader(snapshot: snapshot, startFrame: 0)
+    _ = try #require(try reader.readCommitted())
+
+    // Append a 6th valid span first so audio.caf has frames for 6 spans.
+    try writer.append(stereo: Array(repeating: Float(0.3), count: 400), rawMicrophone: nil, at: 6000)
+    snapshot.elapsedSeconds = 6200.0 / 48000.0
+    snapshot.committedSeconds = snapshot.elapsedSeconds
+    try writer.checkpoint(snapshot)
+
+    // Tamper with middle span (index 2) to overlap span index 1 while keeping span 0 and span 3 identical.
+    let manifestURL = root.appendingPathComponent("manifest.json")
+    var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+    var spans = try #require(json["spans"] as? [[String: Any]])
+    #expect(spans.count == 6)
+    spans[2]["startFrame"] = 1050 // overlaps span[1] which covers 1000..<1200!
+    json["spans"] = spans
+    let tampered = try JSONSerialization.data(withJSONObject: json)
+    try tampered.write(to: manifestURL, options: .atomic)
+
+    #expect(throws: TranscriptionFailure.self) {
+        _ = try reader.readCommitted()
+    }
+}

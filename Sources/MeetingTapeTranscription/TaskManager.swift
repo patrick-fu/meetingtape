@@ -90,8 +90,8 @@ public enum TranscriptionManager {
         return task
     }
 
-    public static func retry(_ id: String, model: TranscriptModel, source: TranscriptSource? = nil) throws -> TranscriptionTask {
-        let store = try TranscriptionStore()
+    public static func retry(_ id: String, model: TranscriptModel, source: TranscriptSource? = nil, store providedStore: TranscriptionStore? = nil, launchWorker: Bool = true) throws -> TranscriptionTask {
+        let store = try providedStore ?? TranscriptionStore()
         do {
             let lock = try TranscriptionLock(store.taskDirectory(id).appendingPathComponent("worker.lock"))
             defer { withExtendedLifetime(lock) {} }
@@ -110,7 +110,7 @@ public enum TranscriptionManager {
             task.lastLaunchAt = ISO8601DateFormatter().string(from: Date())
             try store.save(task)
         }
-        launch(id)
+        if launchWorker { launch(id) }
         return try store.task(id)
     }
 

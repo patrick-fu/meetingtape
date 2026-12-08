@@ -119,5 +119,6 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, NSMenuIt
         invokingInstall = false
         installationPending = updateOnQuitReady
         setInstalling(false)
+        updateState()
     }
 }

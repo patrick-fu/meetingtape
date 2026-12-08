@@ -21,7 +21,8 @@ final class LiveCaptionModel: ObservableObject {
     @Published private(set) var targetLanguage: String
     @Published private(set) var provider: SubtitleTranslationProvider
     @Published private(set) var recognitionProvider: LiveRecognitionProvider
-    @Published private(set) var installingLocal = false
+    @Published var installingLocal = false { didSet { onInstallingLocalChange?() } }
+    var onInstallingLocalChange: (() -> Void)?
     @Published private(set) var localInstallationMessage: String?
     @Published private(set) var lagSeconds = 0.0
     @Published private(set) var segments: [LiveCaptionSegment] = []
@@ -48,6 +49,7 @@ final class LiveCaptionModel: ObservableObject {
     private var snapshot: SessionSnapshot?
     private var observedAt = ProcessInfo.processInfo.systemUptime
     private var coverageAt = -1.0
+    private var terminalRecorded = false
     private var controls: Task<Void, Never>?
     private var failedSource = false
     private var displayWrites: Task<Void, Never>?
@@ -103,14 +105,17 @@ final class LiveCaptionModel: ObservableObject {
     }
 
     func observe(_ value: SessionSnapshot?, fromStart: Bool = false) {
-        guard let value else { snapshot = nil; retireCurrent(); return }
+        guard let value else { snapshot = nil; terminalRecorded = false; retireCurrent(); return }
         let changed = snapshot?.sessionID != value.sessionID
         snapshot = value; observedAt = ProcessInfo.processInfo.systemUptime
         if changed {
-            retireCurrent(); segments = []; message = nil; acceptedRevision = 0; coverageAt = -1
+            retireCurrent(); segments = []; message = nil; acceptedRevision = 0; coverageAt = -1; terminalRecorded = false
         }
         let terminal = [.completed, .failed].contains(value.state)
-        if changed || floor(value.elapsedSeconds) > floor(coverageAt) || terminal {
+        let enteredTerminal = terminal && !terminalRecorded
+        let advancedCoverage = floor(value.elapsedSeconds) > floor(coverageAt)
+        if changed || advancedCoverage || enteredTerminal {
+            if terminal { terminalRecorded = true }
             recordControls(at: fromStart && changed ? 0 : value.elapsedSeconds, newObserver: changed && !fromStart, flushImmediately: terminal)
         }
         if [.completed, .failed].contains(value.state) {

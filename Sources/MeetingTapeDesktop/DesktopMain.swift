@@ -23,6 +23,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
     private var recordMenuItem: NSMenuItem!
     private var panelMenuItem: NSMenuItem!
     private var terminationPending = false
+    private var hasResignedActive = false
     private var lastWindowState: WindowSyncState?
     private lazy var updater = AppUpdater(model: model)
 
@@ -54,12 +55,14 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         statusMenu.addItem(withTitle: "退出 MeetingTape", action: #selector(quit), keyEquivalent: "").target = self
         statusItem.menu = statusMenu
         model.onChange = { [weak self] in self?.updateWindows() }
+        model.onUpdateBusyChange = { [weak self] in self?.updater.updateState() }
         model.liveCaptions.onResize = { [weak self] in self?.updateWindows() }
         model.onOpenLibrary = { [weak self] in self?.showLibrary() }
         model.onShowRecordingPanel = { [weak self] in self?.showRecordingPanel() }
         model.onOpenSettings = { [weak self] in self?.showSettings() }
         model.onOpenMinutesSettings = { [weak self] in self?.model.settingsSection = .minutes; self?.showSettings() }
         configureMenu()
+        updater.updateState()
         updateWindows()
         showLibrary()
         model.launch()
@@ -67,6 +70,12 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showLibrary(); return true }
+    func applicationDidResignActive(_ notification: Notification) { hasResignedActive = true }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard hasResignedActive else { return }
+        hasResignedActive = false
+        model.handleApplicationDidBecomeActive()
+    }
 
     @objc private func showLibrary() {
         libraryWindow.makeKeyAndOrderFront(nil)
@@ -94,6 +103,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        model.transcription.refreshCredentialStatus()
     }
 
     private func updateWindows() {
@@ -101,10 +111,6 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         let previous = lastWindowState
         let panelVisibilityMismatch = next.panelVisible != recordingPanel.isVisible
         guard next != previous || panelVisibilityMismatch else { return }
-
-        if previous == nil || previous?.updateBusy != next.updateBusy {
-            updater.updateState()
-        }
         if previous == nil || previous?.panelExpanded != next.panelExpanded || previous?.compactHeight != next.compactHeight {
             recordingPanel.resize(expanded: next.panelExpanded, compactHeight: next.compactHeight)
         }
@@ -228,7 +234,6 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
 }
 
 struct WindowSyncState: Equatable {
-    var updateBusy: Bool
     var panelExpanded: Bool
     var compactHeight: CGFloat
     var panelPinned: Bool
@@ -241,7 +246,6 @@ struct WindowSyncState: Equatable {
     @MainActor
     static func capture(from model: AppModel) -> WindowSyncState {
         WindowSyncState(
-            updateBusy: model.updateBusy,
             panelExpanded: model.panelExpanded,
             compactHeight: model.liveCaptions.compactHeight,
             panelPinned: model.panelPinned,
