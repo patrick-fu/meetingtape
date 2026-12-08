@@ -5,28 +5,42 @@ import Sparkle
 @MainActor
 final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, NSMenuItemValidation {
     private let model: AppModel
+    private let startUpdaterController: Bool
     private lazy var controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
     private var started = false
     private var installHandler: (() -> Void)?
     private var invokingInstall = false
     private var updateOnQuitReady = false
+    private var pendingStateTask: Task<Void, Never>?
     private(set) var installationPending = false
     @Published private(set) var automaticallyUpdates = true
     @Published private(set) var canCheck = false
     @Published private(set) var available = false
 
-    init(model: AppModel) { self.model = model }
+    init(model: AppModel, startUpdaterController: Bool = true) {
+        self.model = model
+        self.startUpdaterController = startUpdaterController
+    }
+
+    deinit {
+        pendingStateTask?.cancel()
+    }
 
     func updateState() {
         defer {
-            let enabled = started && controller.updater.automaticallyChecksForUpdates && controller.updater.automaticallyDownloadsUpdates
-            if automaticallyUpdates != enabled { automaticallyUpdates = enabled }
-            let canCheck = started && !model.updateBusy && controller.updater.canCheckForUpdates
-            if self.canCheck != canCheck { self.canCheck = canCheck }
+            if startUpdaterController {
+                let enabled = started && controller.updater.automaticallyChecksForUpdates && controller.updater.automaticallyDownloadsUpdates
+                if automaticallyUpdates != enabled { automaticallyUpdates = enabled }
+                let canCheck = started && !model.updateBusy && controller.updater.canCheckForUpdates
+                if self.canCheck != canCheck { self.canCheck = canCheck }
+            }
             if available != started { available = started }
         }
         guard !model.updateBusy else { return }
-        if !started { started = true; controller.startUpdater() }
+        if !started {
+            started = true
+            if startUpdaterController { controller.startUpdater() }
+        }
         if let installHandler, !invokingInstall {
             invokingInstall = true
             setInstalling(true)
@@ -87,6 +101,15 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, NSMenuIt
         installHandler = handler
         invokingInstall = false
         setInstalling(false)
+        scheduleUpdateState()
+    }
+
+    private func scheduleUpdateState() {
+        pendingStateTask?.cancel()
+        pendingStateTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            self?.updateState()
+        }
     }
 
     func cancelTerminationWhileBusy() {
@@ -115,9 +138,12 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, NSMenuIt
     }
 
     private func clearInstallation() {
+        pendingStateTask?.cancel()
+        pendingStateTask = nil
         installHandler = nil
         invokingInstall = false
         installationPending = updateOnQuitReady
         setInstalling(false)
+        updateState()
     }
 }

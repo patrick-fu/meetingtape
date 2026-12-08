@@ -1,5 +1,6 @@
 import Foundation
 import MeetingTapeCore
+import MeetingTapeTranscription
 
 struct DesktopFailure: LocalizedError {
     let message: String
@@ -11,6 +12,69 @@ actor RecordingClient {
 
     init(executable: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/meetingtape")) {
         self.executable = executable
+    }
+
+    static func inProcessCommand(
+        _ arguments: [String],
+        helperExecutable: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/meetingtape"),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async throws -> SessionSnapshot? {
+        guard let command = arguments.first else {
+            throw DesktopFailure(message: "缺少录音命令。")
+        }
+        switch command {
+        case "status":
+            return try await Task.detached(priority: .userInitiated) {
+                let paths = try HostPaths(environment: environment)
+                return try HostTransport.querySnapshot(.status, paths: paths)
+            }.value
+        case "stop":
+            let rest = Array(arguments.dropFirst())
+            let sessionID: String?
+            if let index = rest.firstIndex(of: "--session"), index + 1 < rest.count {
+                sessionID = rest[index + 1]
+            } else {
+                sessionID = nil
+            }
+            let request: HostRequest = sessionID.map { .stopSession($0) } ?? .stop
+            return try await Task.detached(priority: .userInitiated) {
+                let paths = try HostPaths(environment: environment)
+                return try HostTransport.querySnapshot(request, paths: paths)
+            }.value
+        case "recover":
+            let rest = Array(arguments.dropFirst()).filter { $0 != "--json" }
+            guard rest.count == 3, rest[1] == "--out" else {
+                throw DesktopFailure(message: "录音恢复参数无效。")
+            }
+            let source = rest[0], destination = rest[2]
+            return try await Task.detached(priority: .userInitiated) {
+                let paths = try HostPaths(environment: environment)
+                return try HostTransport.recover(directory: source, outputDirectory: destination, paths: paths)
+            }.value
+        case "start":
+            let rest = Array(arguments.dropFirst())
+            guard let outIndex = rest.firstIndex(of: "--out"), outIndex + 1 < rest.count else {
+                throw DesktopFailure(message: "缺少录音输出目录。")
+            }
+            let outputDirectory = URL(fileURLWithPath: rest[outIndex + 1]).standardizedFileURL.path
+            let keepRaw = rest.contains("--keep-raw")
+            guard FileManager.default.isExecutableFile(atPath: helperExecutable.path) else {
+                throw DesktopFailure(message: "找不到录音组件，请重新构建 MeetingTape.app。")
+            }
+            let configuration = RecordingConfiguration(outputDirectory: outputDirectory, keepRawMicrophone: keepRaw)
+            return try await Task.detached(priority: .userInitiated) {
+                let permit = try RecordingPriorityPermit()
+                defer { permit.retain() }
+                let paths = try HostPaths(environment: environment)
+                return try HostTransport.launchHost(executable: helperExecutable, configuration: configuration, paths: paths)
+            }.value
+        default:
+            return try await RecordingClient(executable: helperExecutable).run(arguments)
+        }
+    }
+
+    static func defaultCommand(_ arguments: [String]) async throws -> SessionSnapshot? {
+        try await inProcessCommand(arguments)
     }
 
     func run(_ arguments: [String]) async throws -> SessionSnapshot? {

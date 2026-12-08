@@ -71,6 +71,7 @@ public actor LiveCaptionSession {
                     return document
                 }
             }
+            try? await store.flush(snapshot.sessionID)
             return (try? await store.load(snapshot.sessionID)) ?? document
         } onCancel: { Task { await self.cancel() } }
     }
@@ -292,15 +293,19 @@ private actor LiveSourceCaptionSession {
                         connection.resourceScope = statistics.scope
                     }
                     switch event.type {
-                    case "ready": localReady = true; connection.state = "running"
+                    case "ready":
+                        localReady = true; connection.state = "running"
+                        await update(try await persist())
                     case "caption":
                         guard let segments = event.segments, segments.count <= 20_000,
                               segments.allSatisfy({ $0.start.isFinite && $0.end.isFinite && $0.start >= origin && $0.end >= $0.start && $0.end <= 172800 && $0.text.utf8.count <= 65536 }) else { throw TranscriptionFailure("本地字幕片段无效。") }
-                        try await receiveSegments(segments)
-                    case "finished": serverFinal = true
+                        let saved = try await receiveSegments(segments)
+                        await update(saved)
+                    case "finished":
+                        serverFinal = true
+                        await update(try await persist())
                     default: break
                     }
-                    await update(try await persist())
                 }
             } catch { receiveFailure = error.localizedDescription }
         }
@@ -366,10 +371,12 @@ private actor LiveSourceCaptionSession {
                 guard !cancelled, !Task.isCancelled else { return }
                 let frame = try DoubaoLiveCodec.decode(data, origin: origin)
                 if frame.hasResult {
-                    try await receiveSegments(frame.segments)
+                    let saved = try await receiveSegments(frame.segments)
                     guard document.segments.count <= 20_000 else { throw TranscriptionFailure("实时字幕已达到单次文本上限，录音继续。") }
+                    await update(saved)
+                } else if frame.final {
+                    await update(try await persist())
                 }
-                await update(try await persist())
                 if frame.final { serverFinal = true; return }
             }
         } catch {
@@ -390,7 +397,7 @@ private actor LiveSourceCaptionSession {
         if audioReadSpans.count > 600 { audioReadSpans.removeFirst(audioReadSpans.count - 600) }
     }
 
-    private func receiveSegments(_ segments: [LiveCaptionSegment]) async throws {
+    private func receiveSegments(_ segments: [LiveCaptionSegment]) async throws -> LiveCaptionArchive {
         let receivedAt = Date(), uptime = ProcessInfo.processInfo.systemUptime
         let prior = Dictionary(uniqueKeysWithValues: document.segments.map { ($0.id, $0.revision) })
         let pending = drafts.receive(segments)
@@ -400,7 +407,7 @@ private actor LiveSourceCaptionSession {
             let audio = audioReadSpans.last { $0.start < segment.end && $0.end + 0.001 >= segment.end }?.uptime
             return CaptionRecognitionObservation(id: segment.id + ":" + String(segment.revision), producerID: CaptionObservationClock.producerID, connectionID: connection.id, segmentID: segment.id, revision: segment.revision, source: source, provider: recognitionProvider, first: first, final: segment.final, start: segment.start, end: segment.end, audioReadUptime: audio, receivedUptime: uptime, receivedAt: receivedAt)
         }
-        _ = try await translationQueue.receive(mode: mode, connection: connection, segments: document.segments, observations: observations, inputs: pending, options: options)
+        return try await translationQueue.receive(mode: mode, connection: connection, segments: document.segments, observations: observations, inputs: pending, options: options)
     }
 
     private func send(_ bytes: Data, on connection: URLSessionWebSocketTask) async throws {

@@ -1,7 +1,178 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import MeetingTapeTranscription
+
+actor TranscriptionWorker {
+    private struct ResultCacheKey: Hashable {
+        var taskID: String
+        var model: TranscriptModel
+    }
+
+    private struct CachedResult {
+        var revision: String
+        var runState: TranscriptRunState
+        var sourceStates: [TranscriptRunState]
+        var signatures: [TranscriptFileSignature?]
+        var result: TranscriptResult?
+    }
+
+    struct Snapshot: Sendable {
+        var tasks: [TranscriptionTask]
+        var results: [String: [TranscriptModel: TranscriptResult]]
+        var inventory: TranscriptionInventory
+    }
+
+    private let storeRoot: URL?
+    private let checkCredentials: @Sendable () -> Bool
+    private var cachedCredentialConfigured: Bool?
+    private var resultCache: [ResultCacheKey: CachedResult] = [:]
+    private(set) var resultDecodeCount = 0
+    private(set) var credentialCheckCount = 0
+    private(set) var refreshCount = 0
+
+    init(storeRoot: URL? = nil, checkCredentials: @escaping @Sendable () -> Bool = { TranscriptionCredentials.configured() }) {
+        self.storeRoot = storeRoot
+        self.checkCredentials = checkCredentials
+    }
+
+    func credentialConfigured(forceRefresh: Bool = false) -> Bool {
+        if !forceRefresh, let cached = cachedCredentialConfigured {
+            return cached
+        }
+        credentialCheckCount += 1
+        let value = checkCredentials()
+        cachedCredentialConfigured = value
+        return value
+    }
+
+    func setCachedCredentialConfigured(_ value: Bool?) {
+        cachedCredentialConfigured = value
+    }
+
+    func refresh(forceCredentialRefresh: Bool = false) throws -> Snapshot {
+        refreshCount += 1
+        let store = try TranscriptionStore(root: storeRoot)
+        let rawTasks = try store.tasks()
+        let tasks: [TranscriptionTask] = rawTasks.map { task in
+            if !task.finished || task.workerPID != nil {
+                return (try? TranscriptionManager.status(task.id, store: store)) ?? task
+            }
+            return task
+        }
+
+        let activeTaskIDs = Set(tasks.map(\.id))
+        resultCache = resultCache.filter { activeTaskIDs.contains($0.key.taskID) }
+
+        var values: [String: [TranscriptModel: TranscriptResult]] = [:]
+        for task in tasks {
+            for run in task.runs {
+                let key = ResultCacheKey(taskID: task.id, model: run.model)
+                var signatures: [TranscriptFileSignature?] = []
+                signatures.reserveCapacity(run.sources.count * 2)
+                for source in run.sources {
+                    for partial in [false, true] {
+                        let url = try? store.resultPath(task.id, model: run.model, source: source.source, partial: partial)
+                        signatures.append(url.flatMap(TranscriptFileSignature.of))
+                    }
+                }
+                let sourceStates = run.sources.map(\.state)
+                if let cached = resultCache[key],
+                   cached.revision == run.revision,
+                   cached.runState == run.state,
+                   cached.sourceStates == sourceStates,
+                   cached.signatures == signatures {
+                    if let transcript = cached.result {
+                        values[task.id, default: [:]][run.model] = transcript
+                    }
+                    continue
+                }
+                if let decoded = try? store.resultWithSignatures(task.id, model: run.model) {
+                    resultDecodeCount += 1
+                    resultCache[key] = CachedResult(
+                        revision: run.revision,
+                        runState: run.state,
+                        sourceStates: sourceStates,
+                        signatures: decoded.signatures,
+                        result: decoded.result
+                    )
+                    values[task.id, default: [:]][run.model] = decoded.result
+                } else if signatures.allSatisfy({ $0 == nil }) {
+                    resultCache[key] = CachedResult(
+                        revision: run.revision,
+                        runState: run.state,
+                        sourceStates: sourceStates,
+                        signatures: signatures,
+                        result: nil
+                    )
+                } else {
+                    // Do not negative-cache on read/decode failure when a file existed:
+                    // avoids TOCTOU caching nil under a newly replaced valid file's signature.
+                    resultCache.removeValue(forKey: key)
+                }
+            }
+        }
+
+        let configured = credentialConfigured(forceRefresh: forceCredentialRefresh)
+        let inventory = try LocalModels.inventory(includeExisting: false, credentialConfigured: configured, store: store)
+        return Snapshot(tasks: tasks, results: values, inventory: inventory)
+    }
+
+    func start(inputPath: String, models: [TranscriptModel]) throws {
+        _ = try TranscriptionManager.enqueue(input: inputPath, models: models)
+    }
+
+    func retry(taskID: String, model: TranscriptModel, source: TranscriptSource) throws {
+        let store = try storeRoot.map { try TranscriptionStore(root: $0) }
+        _ = try TranscriptionManager.retry(taskID, model: model, source: source, store: store)
+    }
+
+    func install(model: TranscriptModel, profile: String, reuse: Bool, reuseRoot: String?) throws {
+        try LocalModels.launch(model: model, profile: profile, reuse: reuse, reuseRoot: reuseRoot)
+    }
+
+    func discoverExisting(root: URL) -> [String: LocalInstallation] {
+        LocalModels.existing(root: root)
+    }
+
+    func saveSettings(_ settings: TranscriptionSettings) throws {
+        let store = try TranscriptionStore(root: storeRoot)
+        try store.saveSettings(settings)
+    }
+
+    func connect(_ credential: DoubaoCredential) throws {
+        try TranscriptionConnection.test(credential: credential)
+        try TranscriptionCredentials.save(credential)
+        cachedCredentialConfigured = true
+    }
+
+    func testConnection() throws {
+        do {
+            try TranscriptionConnection.test()
+            cachedCredentialConfigured = true
+        } catch {
+            cachedCredentialConfigured = nil
+            throw error
+        }
+    }
+
+    func removeCredentials() throws {
+        try TranscriptionCredentials.remove()
+        cachedCredentialConfigured = false
+    }
+
+    nonisolated func prepareWatchedDirectories() {
+        _ = try? TranscriptionStore(root: storeRoot)
+    }
+
+    nonisolated func watchedDirectories() -> [URL] {
+        let resolvedRoot = storeRoot
+            ?? ProcessInfo.processInfo.environment["MEETINGTAPE_TRANSCRIPTION_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape/transcription")
+        return [resolvedRoot, resolvedRoot.appendingPathComponent("tasks")]
+    }
+}
 
 @MainActor
 final class TranscriptionModel: ObservableObject {
@@ -13,17 +184,49 @@ final class TranscriptionModel: ObservableObject {
     @Published var updating = false
     @Published private(set) var fileConnectionVerified = false
     private(set) var stateLoaded = false
+    var onStateChange: (() -> Void)?
     var updateBusy: Bool {
         !stateLoaded || busy || tasks.contains { !$0.finished }
             || inventory?.installations.contains { ["installing", "validating"].contains($0.state) } == true
     }
+    var needsPolling: Bool {
+        tasks.contains { !$0.finished }
+            || inventory?.installations.contains { ["installing", "validating"].contains($0.state) } == true
+    }
     @Published var existingModels: [String: LocalInstallation] = [:]
-    private let client = RecordingClient()
+    let worker: TranscriptionWorker
+    private let pollInterval: Duration
     private var polling = false
     private var pollingWaiters: [CheckedContinuation<Void, Never>] = []
     private var operationRevision = 0
     private var timer: Task<Void, Never>?
+    private var launchTask: Task<Void, Never>?
+    private var watcherDebounceTask: Task<Void, Never>?
+    private var directoryWatchers: [DirectoryWatcher] = []
+    private var monitoringStarted = false
+    private var monitoringGeneration: UInt64 = 0
+    private var pendingExternalRefresh = false
+    private var pendingCredentialRefresh = false
     private var existingRoot: URL?
+    private var lastReportedUpdateBusy: Bool?
+
+    init(storeRoot: URL? = nil,
+         pollInterval: Duration = .seconds(2),
+         checkCredentials: @escaping @Sendable () -> Bool = { TranscriptionCredentials.configured() }) {
+        self.worker = TranscriptionWorker(storeRoot: storeRoot, checkCredentials: checkCredentials)
+        self.pollInterval = pollInterval
+    }
+
+    deinit {
+        launchTask?.cancel()
+        timer?.cancel()
+        watcherDebounceTask?.cancel()
+        for watcher in directoryWatchers { watcher.cancel() }
+    }
+
+    private func isMonitoringActive(generation: UInt64) -> Bool {
+        monitoringStarted && monitoringGeneration == generation
+    }
 
     func launch() {
         if let data = UserDefaults.standard.data(forKey: "transcriptionModelBookmark") {
@@ -34,15 +237,125 @@ final class TranscriptionModel: ObservableObject {
                 if stale { UserDefaults.standard.set(try url.bookmarkData(options: .withSecurityScope), forKey: "transcriptionModelBookmark") }
             } catch { message = "已有模型目录访问凭据需要刷新，请在设置中重新选择目录。" }
         }
-        timer = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.refresh()
-                try? await Task.sleep(for: .seconds(2))
-            }
+        monitoringGeneration &+= 1
+        let generation = monitoringGeneration
+        monitoringStarted = true
+        launchTask?.cancel()
+        // Ensure store directories exist, then register directory watchers BEFORE the initial scan
+        // so initial scan never self-triggers watcher events and external CLI mutations during
+        // the startup window cannot be missed.
+        worker.prepareWatchedDirectories()
+        startDirectoryWatchers(generation: generation)
+        launchTask = Task { [weak self] in
+            guard let self, self.isMonitoringActive(generation: generation) else { return }
+            await self.refresh()
+            guard self.isMonitoringActive(generation: generation) else { return }
+            self.updatePollingState()
         }
     }
 
-    @discardableResult func refresh(duringOperation: Bool = false) async -> Bool {
+    func stopMonitoring() {
+        monitoringStarted = false
+        monitoringGeneration &+= 1
+        pendingExternalRefresh = false
+        launchTask?.cancel(); launchTask = nil
+        timer?.cancel(); timer = nil
+        watcherDebounceTask?.cancel(); watcherDebounceTask = nil
+        for watcher in directoryWatchers { watcher.cancel() }
+        directoryWatchers.removeAll()
+    }
+
+    func notifyExternalChange(forGeneration expectedGeneration: UInt64? = nil) {
+        guard monitoringStarted else { return }
+        if let expectedGeneration, expectedGeneration != monitoringGeneration { return }
+        let generation = monitoringGeneration
+        watcherDebounceTask?.cancel()
+        watcherDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled, let self, self.isMonitoringActive(generation: generation) else { return }
+            if self.polling || self.busy {
+                self.pendingExternalRefresh = true
+                return
+            }
+            await self.refresh()
+            guard self.isMonitoringActive(generation: generation) else { return }
+            self.updatePollingState()
+        }
+    }
+
+    var isPollingTimerActive: Bool { timer != nil }
+    var activeWatcherCount: Int { directoryWatchers.count }
+
+    private func startDirectoryWatchers(generation: UInt64) {
+        for watcher in directoryWatchers { watcher.cancel() }
+        directoryWatchers.removeAll()
+        guard isMonitoringActive(generation: generation) else { return }
+        let directories = worker.watchedDirectories()
+        for dir in directories {
+            let watcher = DirectoryWatcher(directory: dir, onChange: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.notifyExternalChange(forGeneration: generation)
+                }
+            })
+            directoryWatchers.append(watcher)
+        }
+    }
+
+    private func updatePollingState() {
+        guard monitoringStarted else { return }
+        if needsPolling {
+            if timer == nil {
+                let interval = pollInterval
+                timer = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: interval)
+                        guard !Task.isCancelled, let self else { return }
+                        await self.refresh()
+                        if !self.needsPolling {
+                            self.timer = nil
+                            return
+                        }
+                    }
+                }
+            }
+        } else {
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
+    private func notifyUpdateBusyIfChanged() {
+        let current = updateBusy
+        if lastReportedUpdateBusy != current {
+            lastReportedUpdateBusy = current
+            onStateChange?()
+        }
+    }
+
+    func refreshCredentialStatus() {
+        pendingCredentialRefresh = true
+        guard !busy, !polling else { return }
+        Task { [weak self] in
+            _ = await self?.refreshCredentialStatusNow()
+        }
+    }
+
+    @discardableResult func refreshCredentialStatusNow() async -> Bool {
+        pendingCredentialRefresh = true
+        while polling { await withCheckedContinuation { pollingWaiters.append($0) } }
+        guard !busy else { return false }
+        return await refresh(duringOperation: false, forceCredentialRefresh: true)
+    }
+
+    private func schedulePendingRefreshIfNeeded() {
+        guard !busy, !polling, pendingCredentialRefresh || (pendingExternalRefresh && monitoringStarted) else { return }
+        Task { [weak self] in
+            _ = await self?.refresh()
+        }
+    }
+
+    @discardableResult func refresh(duringOperation: Bool = false, forceCredentialRefresh: Bool = false) async -> Bool {
+        if forceCredentialRefresh { pendingCredentialRefresh = true }
         guard !polling, !busy || duringOperation else { return false }
         polling = true
         defer {
@@ -50,42 +363,55 @@ final class TranscriptionModel: ObservableObject {
             let waiters = pollingWaiters; pollingWaiters.removeAll()
             for waiter in waiters { waiter.resume() }
         }
-        let revision = operationRevision
-        do {
-            let data = try await client.data(["transcribe", "list"])
-            let tasks = try JSONDecoder().decode([TranscriptionTask].self, from: data)
-            var values: [String: [TranscriptModel: TranscriptResult]] = [:]
-            let snapshots = tasks
-            values = await Task.detached {
-                var result: [String: [TranscriptModel: TranscriptResult]] = [:]
-                guard let store = try? TranscriptionStore() else { return result }
-                for task in snapshots { for run in task.runs {
-                    if let transcript = try? store.result(task.id, model: run.model) { result[task.id, default: [:]][run.model] = transcript }
-                } }
-                return result
-            }.value
-            let inventory = try JSONDecoder().decode(TranscriptionInventory.self, from: await client.data(["transcribe", "models"]))
-            guard revision == operationRevision else { return false }
-            self.tasks = tasks; results = values; self.inventory = inventory
-            stateLoaded = true
-            return true
-        } catch {
-            if revision == operationRevision { message = error.localizedDescription }
-            return false
+        var overallSuccess = false
+        var firstPass = true
+        while firstPass || pendingCredentialRefresh || (pendingExternalRefresh && monitoringStarted) {
+            let shouldForceCredentials = pendingCredentialRefresh
+            if shouldForceCredentials { pendingCredentialRefresh = false }
+            let wasExternal = pendingExternalRefresh
+            if wasExternal { pendingExternalRefresh = false }
+            firstPass = false
+
+            let revision = operationRevision
+            do {
+                let snapshot = try await worker.refresh(forceCredentialRefresh: shouldForceCredentials)
+                guard revision == operationRevision else {
+                    if shouldForceCredentials { pendingCredentialRefresh = true }
+                    if wasExternal { pendingExternalRefresh = true }
+                    return overallSuccess
+                }
+                self.tasks = snapshot.tasks
+                self.results = snapshot.results
+                self.inventory = snapshot.inventory
+                stateLoaded = true
+                overallSuccess = true
+                updatePollingState()
+                notifyUpdateBusyIfChanged()
+            } catch {
+                if revision == operationRevision { message = error.localizedDescription }
+                return overallSuccess
+            }
         }
+        return overallSuccess
     }
 
     func task(for path: String) -> TranscriptionTask? { tasks.first { URL(fileURLWithPath: $0.inputPath).resolvingSymlinksInPath().path == URL(fileURLWithPath: path).resolvingSymlinksInPath().path } }
 
     func start(_ item: RecordingItem, models: [TranscriptModel]) {
-        var arguments = ["transcribe", "start", item.url.path, "--models", models.map(\.rawValue).joined(separator: ",")]
-        if models.contains(.doubao) { arguments.append("--allow-cloud") }
-        perform(arguments)
+        let inputPath = item.url.path
+        perform(work: { try await $0.start(inputPath: inputPath, models: models) })
     }
-    func retry(_ task: TranscriptionTask, model: TranscriptModel, source: TranscriptSource) { perform(["transcribe", "retry", task.id, model.rawValue, "--source", source.rawValue]) }
+
+    func retry(_ task: TranscriptionTask, model: TranscriptModel, source: TranscriptSource) {
+        let taskID = task.id
+        perform(work: { try await $0.retry(taskID: taskID, model: model, source: source) })
+    }
+
     func install(_ model: TranscriptModel, profile: String, reuse: Bool) {
-        perform(["transcribe", "install", model.rawValue, "--profile", profile] + (reuse ? ["--reuse"] : []) + (reuse ? existingRoot.map { ["--reuse-root", $0.path] } ?? [] : []))
+        let reuseRoot = reuse ? existingRoot?.path : nil
+        perform(work: { try await $0.install(model: model, profile: profile, reuse: reuse, reuseRoot: reuseRoot) })
     }
+
     func discoverExisting() {
         guard !updating else { return }
         let panel = NSOpenPanel()
@@ -101,59 +427,66 @@ final class TranscriptionModel: ObservableObject {
             message = "本次可使用所选目录，重开应用后需要重新选择。"
         }
         Task {
-            do {
-                let data = try await client.data(["transcribe", "models", "--existing-root", url.path])
-                existingModels = try JSONDecoder().decode(TranscriptionInventory.self, from: data).existingInstallations
-                if existingModels.isEmpty { message = "未发现已有本地转写模型，可选择一键安装。" }
-            } catch { message = error.localizedDescription }
+            existingModels = await worker.discoverExisting(root: url)
+            if existingModels.isEmpty { message = "未发现已有本地转写模型，可选择一键安装。" }
         }
     }
+
     func save(_ settings: TranscriptionSettings, completion: @escaping (Bool) -> Void) {
-        perform(["transcribe", "settings", "--save-stdin"], input: try? JSONEncoder().encode(settings), success: "转写偏好已保存", completion: completion)
+        perform(work: { try await $0.saveSettings(settings) }, success: "转写偏好已保存", completion: completion)
     }
 
     func connect(_ credential: DoubaoCredential, completion: @escaping (Bool) -> Void) {
         guard !busy, !updating else { completion(false); return }
         operationRevision += 1
         busy = true; message = nil
+        notifyUpdateBusyIfChanged()
         Task {
             var saved = false
             do {
-                let input = try JSONEncoder().encode(credential)
-                _ = try await client.data(["transcribe", "credentials", "test-stdin"], input: input)
-                _ = try await client.data(["transcribe", "credentials", "save-stdin"], input: input)
+                try await worker.connect(credential)
                 fileConnectionVerified = true; saved = true
                 message = "文件转写连接已验证，凭据已保存到钥匙串。"
             } catch { message = error.localizedDescription }
             await refreshAfterOperation(); completion(saved); busy = false
+            updatePollingState()
+            notifyUpdateBusyIfChanged()
+            schedulePendingRefreshIfNeeded()
         }
     }
 
     func testConnection() {
-        perform(["transcribe", "credentials", "test"], success: "文件转写连接已验证。实时转写与翻译需分别开通。") { [weak self] passed in self?.fileConnectionVerified = passed }
+        perform(work: { try await $0.testConnection() }, success: "文件转写连接已验证。实时转写与翻译需分别开通。") { [weak self] passed in
+            self?.fileConnectionVerified = passed
+        }
     }
+
     func removeCredentials() {
-        perform(["transcribe", "credentials", "remove"], success: "已移除钥匙串中的豆包凭据") { [weak self] removed in
+        perform(work: { try await $0.removeCredentials() }, success: "已移除钥匙串中的豆包凭据") { [weak self] removed in
             if removed { self?.fileConnectionVerified = false }
         }
     }
 
-    private func perform(_ arguments: [String], input: Data? = nil, success: String? = nil, completion: ((Bool) -> Void)? = nil) {
+    private func perform(work: @escaping @Sendable (TranscriptionWorker) async throws -> Void, success: String? = nil, completion: ((Bool) -> Void)? = nil) {
         guard !busy, !updating else { completion?(false); return }
         operationRevision += 1
         busy = true; message = nil
+        notifyUpdateBusyIfChanged()
         Task {
             var passed = false
-            do { _ = try await client.data(arguments, input: input); message = success; passed = true }
+            do { try await work(worker); message = success; passed = true }
             catch { message = error.localizedDescription }
             await refreshAfterOperation()
             completion?(passed)
             busy = false
+            updatePollingState()
+            notifyUpdateBusyIfChanged()
+            schedulePendingRefreshIfNeeded()
         }
     }
 
     private func refreshAfterOperation() async {
-        if polling { await withCheckedContinuation { pollingWaiters.append($0) } }
+        while polling { await withCheckedContinuation { pollingWaiters.append($0) } }
         await refresh(duringOperation: true)
     }
 }

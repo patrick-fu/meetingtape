@@ -14,11 +14,12 @@ public struct TranscriptionInventory: Codable, Sendable {
 }
 
 public enum LocalModels {
-    public static func inventory(includeExisting: Bool = false) throws -> TranscriptionInventory {
-        let store = try TranscriptionStore()
+    public static func inventory(includeExisting: Bool = false, credentialConfigured: Bool? = nil, store providedStore: TranscriptionStore? = nil) throws -> TranscriptionInventory {
+        let store = try providedStore ?? TranscriptionStore()
         let memory = Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824)
         var statuses = TranscriptModel.allCases.filter(\.local).compactMap { try? store.read(store.root.appendingPathComponent("install-\($0.rawValue).json")) as ModelInstallationStatus }
-        if let lock = try? TranscriptionLock(store.root.appendingPathComponent("install.lock")) {
+        if statuses.contains(where: { ["installing", "validating"].contains($0.state) }),
+           let lock = try? TranscriptionLock(store.root.appendingPathComponent("install.lock")) {
             defer { withExtendedLifetime(lock) {} }
             for index in statuses.indices where ["installing", "validating"].contains(statuses[index].state) {
                 let path = store.root.appendingPathComponent("install-\(statuses[index].model.rawValue).json")
@@ -36,7 +37,7 @@ public enum LocalModels {
         let supported = false
         #endif
         return TranscriptionInventory(settings: try store.settings(), memoryGiB: memory, recommendedProfile: memory >= 32 ? "standard" : "low-memory",
-            localSupported: supported, credentialConfigured: TranscriptionCredentials.configured(), existingInstallations: includeExisting ? existing() : [:], installations: statuses, automaticError: error)
+            localSupported: supported, credentialConfigured: credentialConfigured ?? TranscriptionCredentials.configured(), existingInstallations: includeExisting ? existing() : [:], installations: statuses, automaticError: error)
     }
 
     public static func existing(root selectedRoot: URL? = nil) -> [String: LocalInstallation] {
@@ -64,7 +65,7 @@ public enum LocalModels {
         defer { withExtendedLifetime(guardLock) {} }
         if let lock = try? TranscriptionLock(store.root.appendingPathComponent("install.lock")) { withExtendedLifetime(lock) {} }
         else { throw TranscriptionFailure("另一个模型正在安装，请稍后。") }
-        guard let executable = Bundle.main.executableURL else { throw TranscriptionFailure("无法找到转写组件。") }
+        guard let executable = TranscriptionHelper.executableURL() else { throw TranscriptionFailure("无法找到转写组件。") }
         let process = Process(); process.executableURL = executable
         process.arguments = ["__install", model.rawValue, profile, reuse ? "reuse" : "download"]
         if let reuseRoot { process.arguments?.append(reuseRoot) }

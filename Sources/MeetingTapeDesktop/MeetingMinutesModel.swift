@@ -50,13 +50,15 @@ final class MeetingMinutesModel: ObservableObject {
     let store = MeetingMinutesStore()
     let terms = ConfirmedTermStore()
     private let runs = MinutesRunFiles()
-    private var jobs: [String: Task<MeetingMinutesVersion, any Error>] = [:]
+    var onBusyChange: (() -> Void)?
+    private var lastReportedBusy: Bool?
+    private var jobs: [String: Task<MeetingMinutesVersion, any Error>] = [:] { didSet { notifyBusyIfChanged() } }
     private var subscription: AnyCancellable?
     private var considered: Set<String> = []
     private var persistenceFailures: Set<String> = []
     private var committingSessions: Set<String> = []
     private let captions: LiveCaptionModel
-    private var preparations: [String: Task<Void, Never>] = [:]
+    private var preparations: [String: Task<Void, Never>] = [:] { didSet { notifyBusyIfChanged() } }
     private var acceptingAutomatic = true
     private var preserving = false
 
@@ -66,6 +68,12 @@ final class MeetingMinutesModel: ObservableObject {
     }
 
     var busy: Bool { !jobs.isEmpty || !preparations.isEmpty }
+    private func notifyBusyIfChanged() {
+        let current = busy
+        guard lastReportedBusy != current else { return }
+        lastReportedBusy = current
+        onBusyChange?()
+    }
     func lastRun(_ sessionID: String) throws -> MinutesRun? {
         guard var run = try runs.load(sessionID) else { return nil }
         if jobs[sessionID] == nil, preparations[sessionID] == nil, ["queued", "running"].contains(run.state) {

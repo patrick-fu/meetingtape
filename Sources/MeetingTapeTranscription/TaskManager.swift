@@ -46,7 +46,7 @@ public enum TranscriptionManager {
         do {
             let store = try TranscriptionStore()
             let settings = try store.settings()
-            guard settings.automatic, let executable = Bundle.main.executableURL else { return }
+            guard settings.automatic, let executable = TranscriptionHelper.executableURL() else { return }
             let process = Process(); process.executableURL = executable
             process.arguments = ["__automatic", output, snapshot.sessionID, settings.models.map(\.rawValue).joined(separator: ",")]
             process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
@@ -65,8 +65,8 @@ public enum TranscriptionManager {
         }
     }
 
-    public static func status(_ id: String) throws -> TranscriptionTask {
-        let store = try TranscriptionStore()
+    public static func status(_ id: String, store providedStore: TranscriptionStore? = nil) throws -> TranscriptionTask {
+        let store = try providedStore ?? TranscriptionStore()
         var task = try store.task(id)
         if let lock = try? TranscriptionLock(store.taskDirectory(id).appendingPathComponent("worker.lock")) {
             defer { withExtendedLifetime(lock) {} }
@@ -90,8 +90,8 @@ public enum TranscriptionManager {
         return task
     }
 
-    public static func retry(_ id: String, model: TranscriptModel, source: TranscriptSource? = nil) throws -> TranscriptionTask {
-        let store = try TranscriptionStore()
+    public static func retry(_ id: String, model: TranscriptModel, source: TranscriptSource? = nil, store providedStore: TranscriptionStore? = nil, launchWorker: Bool = true) throws -> TranscriptionTask {
+        let store = try providedStore ?? TranscriptionStore()
         do {
             let lock = try TranscriptionLock(store.taskDirectory(id).appendingPathComponent("worker.lock"))
             defer { withExtendedLifetime(lock) {} }
@@ -110,12 +110,12 @@ public enum TranscriptionManager {
             task.lastLaunchAt = ISO8601DateFormatter().string(from: Date())
             try store.save(task)
         }
-        launch(id)
+        if launchWorker { launch(id) }
         return try store.task(id)
     }
 
     public static func launch(_ id: String) {
-        guard let executable = Bundle.main.executableURL else { return }
+        guard let executable = TranscriptionHelper.executableURL() else { return }
         let process = Process(); process.executableURL = executable
         process.arguments = ["__transcribe", id]
         process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice

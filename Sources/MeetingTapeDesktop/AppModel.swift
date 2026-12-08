@@ -10,8 +10,8 @@ final class AppModel: ObservableObject {
     @Published var selectedID: String?
     @Published var query = ""
     @Published var filter = "all"
-    @Published var snapshot: SessionSnapshot?
-    @Published var operation: String?
+    @Published var snapshot: SessionSnapshot? { didSet { notifyUpdateBusyIfChanged() } }
+    @Published var operation: String? { didSet { notifyUpdateBusyIfChanged() } }
     @Published var activeTitle = "新录音" {
         didSet {
             guard active, let sessionID = snapshot?.sessionID else { return }
@@ -35,44 +35,72 @@ final class AppModel: ObservableObject {
     @Published var outputDirectory: String
     @Published var keepRaw: Bool
     @Published var showingOnboarding = false
-    @Published var installingUpdate = false
-    private(set) var recordingStatusLoaded = false
+    @Published var installingUpdate = false { didSet { onChange?() } }
+    private(set) var recordingStatusLoaded = false { didSet { notifyUpdateBusyIfChanged() } }
     var onChange: (() -> Void)?
+    var onUpdateBusyChange: (() -> Void)?
     var onOpenLibrary: (() -> Void)?
     var onShowRecordingPanel: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     var onOpenMinutesSettings: (() -> Void)?
     @Published var settingsSection = SettingsSection.models
     private let runRecordingCommand: @Sendable ([String]) async throws -> SessionSnapshot?
-    let transcription = TranscriptionModel()
+    let transcription: TranscriptionModel
     lazy var minutes = MeetingMinutesModel(transcription: transcription, captions: liveCaptions)
     lazy var settingsPreferences = SettingsPreferences(transcription: transcription)
     let onboardingPlayback = OnboardingPlayback()
     let liveCaptions: LiveCaptionModel
     private let files: LibraryFiles
     private let defaults: UserDefaults
+    private let hostWatchEnvironment: [String: String]
+    private let activePollInterval: Duration
+    private let idleFallbackInterval: Duration
     private var saveTask: Task<Void, Never>?
     private var waveformTask: Task<Void, Never>?
-    private var pollTask: Task<Void, Never>?
+    private var activePollTask: Task<Void, Never>?
+    private var idleFallbackTask: Task<Void, Never>?
+    private var watcherDebounceTask: Task<Void, Never>?
+    private var directoryWatchers: [DirectoryWatcher] = []
+    private var busyObserversBound = false
+    private var lastReportedUpdateBusy: Bool?
+    private var monitoringStarted = false
     private var player: AVAudioPlayer?
     private var playbackTimer: Timer?
     private var polling = false
     private var revision = 0
     private var libraryLoaded = false
     private var onboardingReviewed = false
+    private(set) var pollCount = 0
 
     init(liveCaptions: LiveCaptionModel = LiveCaptionModel(), files: LibraryFiles = LibraryFiles(),
          defaults: UserDefaults = .standard,
-         runRecordingCommand: @escaping @Sendable ([String]) async throws -> SessionSnapshot? = RecordingClient().run) {
+         transcription: TranscriptionModel = TranscriptionModel(),
+         hostWatchEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+         activePollInterval: Duration = .milliseconds(500),
+         idleFallbackInterval: Duration = .seconds(30),
+         runRecordingCommand: @escaping @Sendable ([String]) async throws -> SessionSnapshot? = RecordingClient.defaultCommand) {
         self.liveCaptions = liveCaptions
+        self.transcription = transcription
         self.runRecordingCommand = runRecordingCommand
         self.files = files
         self.defaults = defaults
+        self.hostWatchEnvironment = hostWatchEnvironment
+        self.activePollInterval = activePollInterval
+        self.idleFallbackInterval = idleFallbackInterval
         panelPinned = defaults.object(forKey: "recordingPanelPinned") as? Bool ?? true
         outputDirectory = defaults.string(forKey: "outputDirectory")
             ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape").path
         keepRaw = defaults.bool(forKey: "keepRaw")
         retainedRecoveryPath = defaults.string(forKey: "retainedRecoveryPath")
+        self.transcription.onStateChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+        self.liveCaptions.onInstallingLocalChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+    }
+
+    deinit {
+        activePollTask?.cancel()
+        idleFallbackTask?.cancel()
+        watcherDebounceTask?.cancel()
+        for watcher in directoryWatchers { watcher.cancel() }
     }
 
     var active: Bool {
@@ -117,6 +145,7 @@ final class AppModel: ObservableObject {
 
     func launch() {
         _ = minutes
+        bindBusyObservers()
         transcription.launch()
         Task {
             do { records = try await files.load() }
@@ -124,12 +153,102 @@ final class AppModel: ObservableObject {
             await refreshLibrary()
             libraryLoaded = true
             if selectedID == nil, let first = records.sorted(by: { $0.date > $1.date }).first { select(first.id) }
+            monitoringStarted = true
             await poll()
-            pollTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(500))
-                    guard !Task.isCancelled, let self else { return }
-                    await self.poll()
+            startDirectoryWatchers()
+            updateMonitoringMode()
+        }
+    }
+
+    func stopMonitoring() {
+        monitoringStarted = false
+        activePollTask?.cancel(); activePollTask = nil
+        idleFallbackTask?.cancel(); idleFallbackTask = nil
+        watcherDebounceTask?.cancel(); watcherDebounceTask = nil
+        for watcher in directoryWatchers { watcher.cancel() }
+        directoryWatchers.removeAll()
+        transcription.stopMonitoring()
+    }
+
+    func notifyUpdateBusyIfChanged() {
+        let current = updateBusy
+        guard lastReportedUpdateBusy != current else { return }
+        lastReportedUpdateBusy = current
+        onUpdateBusyChange?()
+    }
+
+    func handleApplicationDidBecomeActive() {
+        guard transcription.stateLoaded else { return }
+        transcription.refreshCredentialStatus()
+    }
+
+    func bindBusyObservers() {
+        guard !busyObserversBound else { return }
+        busyObserversBound = true
+        transcription.onStateChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+        liveCaptions.onInstallingLocalChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+        minutes.onBusyChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+    }
+
+    private func startDirectoryWatchers() {
+        for watcher in directoryWatchers { watcher.cancel() }
+        directoryWatchers.removeAll()
+        guard let paths = try? HostPaths(environment: hostWatchEnvironment) else { return }
+        let directories = [paths.directory, paths.transportDirectory]
+        for dir in directories {
+            let watcher = DirectoryWatcher(directory: dir, onChange: { [weak self] in
+                Task { @MainActor [weak self] in self?.handleDirectoryChange() }
+            })
+            directoryWatchers.append(watcher)
+        }
+    }
+
+    private func handleDirectoryChange() {
+        guard monitoringStarted else { return }
+        watcherDebounceTask?.cancel()
+        watcherDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled, let self, self.monitoringStarted else { return }
+            await self.poll()
+            self.updateMonitoringMode()
+        }
+    }
+
+    private func updateMonitoringMode() {
+        guard monitoringStarted else { return }
+        if active {
+            idleFallbackTask?.cancel(); idleFallbackTask = nil
+            if activePollTask == nil {
+                let interval = activePollInterval
+                activePollTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: interval)
+                        guard !Task.isCancelled, let self else { return }
+                        await self.poll()
+                        if !self.active {
+                            self.updateMonitoringMode()
+                            return
+                        }
+                    }
+                }
+            }
+        } else {
+            activePollTask?.cancel(); activePollTask = nil
+            if directoryWatchers.isEmpty { startDirectoryWatchers() }
+            if idleFallbackTask == nil {
+                let interval = idleFallbackInterval
+                idleFallbackTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: interval)
+                        guard !Task.isCancelled, let self else { return }
+                        if self.active {
+                            self.updateMonitoringMode()
+                            return
+                        }
+                        if self.directoryWatchers.isEmpty { self.startDirectoryWatchers() }
+                        await self.poll()
+                        self.updateMonitoringMode()
+                    }
                 }
             }
         }
@@ -171,9 +290,10 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = "无法读取录音文件夹：\(error.localizedDescription)" }
     }
 
-    private func poll() async {
+    func poll() async {
         guard operation == nil, !polling else { return }
         polling = true
+        pollCount += 1
         let requestedRevision = revision
         defer { polling = false }
         do {
@@ -214,10 +334,12 @@ final class AppModel: ObservableObject {
                     showingOnboarding = true
                 }
             }
+            updateMonitoringMode()
             onChange?()
         } catch {
             guard requestedRevision == revision else { return }
             errorMessage = "无法读取录音状态：\(error.localizedDescription)"
+            updateMonitoringMode()
             onChange?()
         }
     }
@@ -264,7 +386,8 @@ final class AppModel: ObservableObject {
             guard let value = try await runRecordingCommand(["stop", "--session", expected, "--json"]) else { throw DesktopFailure(message: "未收到录音保存结果。") }
             liveCaptions.observe(value)
             try acceptCompleted(value)
-            snapshot = nil; operation = nil; savedMessage = libraryReadOnly ? "录音文件已保存；资料库整理信息未保存" : "已保存到资料库"; onChange?()
+            snapshot = nil; operation = nil; savedMessage = libraryReadOnly ? "录音文件已保存；资料库整理信息未保存" : "已保存到资料库"
+            updateMonitoringMode(); onChange?()
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -323,6 +446,7 @@ final class AppModel: ObservableObject {
             persist()
             let completedAt = ISO8601DateFormatter().date(from: value.startedAt).map { $0.addingTimeInterval(value.elapsedSeconds) } ?? .distantPast
             minutes.recordingCompleted(sessionID: value.sessionID, at: completedAt)
+            transcription.notifyExternalChange()
         }
         rememberDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
         filter = "all"; query = ""; select(path)
