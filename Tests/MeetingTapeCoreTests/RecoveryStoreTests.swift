@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 import Testing
 @testable import MeetingTapeCore
@@ -251,4 +252,161 @@ import Testing
     #expect(try HostTransport.removeEmptyRecovery(directory: emptyDir.path, paths: paths) == true)
     #expect(!FileManager.default.fileExists(atPath: emptyDir.path))
     #expect(try HostTransport.querySnapshot(.status, paths: paths) == nil)
+}
+
+
+@Test func removeEmptyIfUnusedPreservesUncheckpointedPCMAndInvalidCAF() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-pcm-guard-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // 1. 0-frame manifest, but audio.caf has uncheckpointed PCM payload appended before crash
+    let uncheckpointedAudio = root.appendingPathComponent(".meetingtape-uncheckpointed-audio.recovery")
+    try FileManager.default.createDirectory(at: uncheckpointedAudio, withIntermediateDirectories: true)
+    do {
+        let snap = SessionSnapshot(sessionID: "uncheckpointed-audio", recoveryPath: uncheckpointedAudio.path)
+        let store = try RecoveryStore(directory: uncheckpointedAudio, keepRaw: false, snapshot: snap)
+        // Append PCM without calling checkpoint(): manifest remains 0 frames, audio.caf size > 68 bytes.
+        try store.append(stereo: Array(repeating: 0.25, count: 960), rawMicrophone: nil, at: 0)
+    }
+    let audioSizeBefore = try FileManager.default.attributesOfItem(atPath: uncheckpointedAudio.appendingPathComponent("audio.caf").path)[.size] as? Int64
+    #expect((audioSizeBefore ?? 0) > 68)
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: uncheckpointedAudio.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: uncheckpointedAudio.appendingPathComponent("audio.caf").path))
+
+    // 2. 0-frame manifest with keepRaw, audio.caf is 68 bytes, but microphone.caf has extra PCM payload
+    let uncheckpointedMic = root.appendingPathComponent(".meetingtape-uncheckpointed-mic.recovery")
+    try FileManager.default.createDirectory(at: uncheckpointedMic, withIntermediateDirectories: true)
+    do {
+        let snap = SessionSnapshot(sessionID: "uncheckpointed-mic", recoveryPath: uncheckpointedMic.path)
+        _ = try RecoveryStore(directory: uncheckpointedMic, keepRaw: true, snapshot: snap)
+    }
+    let micHandle = try FileHandle(forWritingTo: uncheckpointedMic.appendingPathComponent("microphone.caf"))
+    try micHandle.seekToEnd()
+    try micHandle.write(contentsOf: Data(repeating: 0x11, count: 16))
+    try micHandle.close()
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: uncheckpointedMic.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: uncheckpointedMic.appendingPathComponent("microphone.caf").path))
+
+    // 3. 0-frame manifest with corrupt 68-byte CAF header must NOT be deleted
+    let corruptCAF = root.appendingPathComponent(".meetingtape-corrupt-caf.recovery")
+    try FileManager.default.createDirectory(at: corruptCAF, withIntermediateDirectories: true)
+    do {
+        let snap = SessionSnapshot(sessionID: "corrupt-caf", recoveryPath: corruptCAF.path)
+        _ = try RecoveryStore(directory: corruptCAF, keepRaw: false, snapshot: snap)
+    }
+    try Data(repeating: 0x00, count: 68).write(to: corruptCAF.appendingPathComponent("audio.caf"))
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: corruptCAF.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: corruptCAF.appendingPathComponent("audio.caf").path))
+}
+
+@Test func discoverAndRemoveEmptyRejectSymlinkRecoveryDirectories() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-symlink-\(UUID().uuidString)")
+    let outDir = root.appendingPathComponent("recordings")
+    let outsideDir = root.appendingPathComponent("outside")
+    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let targetEmpty = outsideDir.appendingPathComponent(".meetingtape-outside-empty.recovery")
+    let targetAudio = outsideDir.appendingPathComponent(".meetingtape-outside-audio.recovery")
+    try FileManager.default.createDirectory(at: targetEmpty, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: targetAudio, withIntermediateDirectories: true)
+    do {
+        let snap = SessionSnapshot(sessionID: "outside-empty", recoveryPath: targetEmpty.path)
+        _ = try RecoveryStore(directory: targetEmpty, keepRaw: false, snapshot: snap)
+    }
+    do {
+        var snap = SessionSnapshot(sessionID: "outside-audio", recoveryPath: targetAudio.path)
+        let store = try RecoveryStore(directory: targetAudio, keepRaw: false, snapshot: snap)
+        try store.append(stereo: Array(repeating: 0.2, count: 960), rawMicrophone: nil, at: 0)
+        snap.elapsedSeconds = 0.01
+        try store.checkpoint(snap)
+    }
+
+    let symEmpty = outDir.appendingPathComponent(".meetingtape-sym-empty.recovery")
+    let symAudio = outDir.appendingPathComponent(".meetingtape-sym-audio.recovery")
+    try FileManager.default.createSymbolicLink(at: symEmpty, withDestinationURL: targetEmpty)
+    try FileManager.default.createSymbolicLink(at: symAudio, withDestinationURL: targetAudio)
+
+    // discover() must never follow symlink recovery directories outside root
+    let discovered = RecordingRecovery.discover(in: [outDir.path])
+    #expect(discovered.isEmpty)
+
+    // removeEmptyIfUnused() must refuse symlink recovery directory and preserve target untouched
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: symEmpty.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: targetEmpty.appendingPathComponent("manifest.json").path))
+    #expect(FileManager.default.fileExists(atPath: targetEmpty.appendingPathComponent("audio.caf").path))
+    #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: symEmpty.path)) != nil)
+}
+
+@Test func isLockedAndDiscoverDoNotBlockOnFIFOWriterLock() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-fifo-\(UUID().uuidString)")
+    let outDir = root.appendingPathComponent("recordings")
+    let fifoDir = outDir.appendingPathComponent(".meetingtape-fifo.recovery")
+    try FileManager.default.createDirectory(at: fifoDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    do {
+        let snap = SessionSnapshot(sessionID: "fifo-session", recoveryPath: fifoDir.path)
+        _ = try RecoveryStore(directory: fifoDir, keepRaw: false, snapshot: snap)
+    }
+    let lockPath = fifoDir.appendingPathComponent("writer.lock").path
+    try FileManager.default.removeItem(atPath: lockPath)
+    #expect(mkfifo(lockPath, 0o600) == 0)
+
+    // None of these may block on the readerless FIFO
+    #expect(RecordingRecovery.isLocked(directory: fifoDir.path) == false)
+    let entries = RecordingRecovery.discover(in: [outDir.path])
+    #expect(entries.count == 1)
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: fifoDir.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: fifoDir.appendingPathComponent("manifest.json").path))
+}
+
+@Test func readOnlyParentPreventsHalfCleanAndSessionCacheClearSurfacesErrors() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-ro-parent-\(UUID().uuidString)")
+    let roParent = root.appendingPathComponent("ro-parent")
+    let stateDir = root.appendingPathComponent("state")
+    let emptyDir = roParent.appendingPathComponent(".meetingtape-ro-empty.recovery")
+    try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        _ = chmod(roParent.path, 0o700)
+        _ = chmod(stateDir.path, 0o700)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    var snap = SessionSnapshot(sessionID: "ro-empty-session", recoveryPath: emptyDir.path)
+    snap.state = .failed
+    do {
+        _ = try RecoveryStore(directory: emptyDir, keepRaw: false, snapshot: snap)
+    }
+
+    // Make parent read-only so rename/rmdir cannot succeed
+    #expect(chmod(roParent.path, 0o500) == 0)
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: emptyDir.path) == nil)
+    // All internal files must remain completely intact (no half-cleaned directory!)
+    #expect(FileManager.default.fileExists(atPath: emptyDir.appendingPathComponent("audio.caf").path))
+    #expect(FileManager.default.fileExists(atPath: emptyDir.appendingPathComponent("manifest.json").path))
+    #expect(FileManager.default.fileExists(atPath: emptyDir.appendingPathComponent("writer.lock").path))
+
+    // Restore parent permissions; verify cache-clear error is thrown when stateDir is read-only
+    #expect(chmod(roParent.path, 0o700) == 0)
+    let paths = try HostPaths(environment: ["MEETINGTAPE_STATE_DIR": stateDir.path])
+    try SessionCache.store(snap, paths: paths)
+    #expect(chmod(stateDir.path, 0o500) == 0)
+
+    let detailed = try HostTransport.removeEmptyRecoveryDetailed(directory: emptyDir.path, paths: paths)
+    #expect(detailed.removedDirectory == true)
+    #expect(detailed.sessionID == "ro-empty-session")
+    #expect(detailed.cacheClearError != nil)
+    #expect(FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("last-session.json").path))
+
+    // Direct clearFailedCache throws while unwritable, then succeeds once writable
+    #expect(throws: Error.self) {
+        try HostTransport.clearFailedCache(sessionID: "ro-empty-session", paths: paths)
+    }
+    #expect(chmod(stateDir.path, 0o700) == 0)
+    try HostTransport.clearFailedCache(sessionID: "ro-empty-session", paths: paths)
+    #expect(!FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("last-session.json").path))
 }

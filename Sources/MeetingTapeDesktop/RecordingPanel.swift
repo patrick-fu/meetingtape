@@ -311,28 +311,58 @@ private struct RecordingPanelView: View {
         return VStack(alignment: .leading, spacing: 12) {
             Text("「\(alert.title)」已停止采集，请留意当前未在录音。").font(.system(size: 12, weight: .medium))
             Text(alert.reason).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(4).textSelection(.enabled)
-            if !alert.hasCommittedAudio {
-                Text("中断前没有已提交的录音，临时目录已自动清理。").font(.system(size: 11)).foregroundStyle(.secondary)
-            } else if recovered {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text("已录音频已自动恢复到资料库。")
+            switch alert.disposition {
+            case .checking:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).scaleEffect(0.75).accessibilityHidden(true)
+                    Text(alert.panelEmptyMessage)
                 }.font(.system(size: 11))
-            } else if let pending {
-                switch pending.status {
-                case .queued, .recovering, .waitingForRecordingToFinish:
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small).scaleEffect(0.75).accessibilityHidden(true)
-                        Text("已录音频正在后台自动恢复到资料库…")
+            case .emptyCleaned:
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(alert.panelEmptyMessage).font(.system(size: 11)).foregroundStyle(.secondary)
+                    if let note = alert.cleanupNote {
+                        Text(note).font(.system(size: 11)).foregroundStyle(.orange).lineLimit(3)
+                    }
+                }
+            case .emptyRetained:
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(alert.panelEmptyMessage).font(.system(size: 11)).foregroundStyle(.orange)
+                    if let note = alert.cleanupNote {
+                        Text(note).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3)
+                    }
+                    if !alert.recoveryPath.isEmpty {
+                        Button("在 Finder 中显示") { model.revealRecovery(path: alert.recoveryPath) }
+                            .buttonStyle(.plain).foregroundStyle(.blue).font(.system(size: 11))
+                    }
+                }
+            case .hasCommittedAudio:
+                if recovered {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        Text("已录音频已自动恢复到资料库。")
                     }.font(.system(size: 11))
-                case .failed(let message):
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("后台自动恢复失败：\(message)").font(.system(size: 11)).foregroundStyle(.orange).lineLimit(3)
-                        HStack(spacing: 10) {
-                            Button("重试恢复") { model.retryRecovery(pending.id) }.controlSize(.small)
-                            Button("在 Finder 中显示") { model.revealRecovery(path: pending.recoveryPath) }
-                                .buttonStyle(.plain).foregroundStyle(.blue)
+                } else if let pending {
+                    switch pending.status {
+                    case .queued, .recovering, .waitingForRecordingToFinish:
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small).scaleEffect(0.75).accessibilityHidden(true)
+                            Text("已录音频正在后台自动恢复到资料库…")
                         }.font(.system(size: 11))
+                    case .failed(let message):
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("后台自动恢复失败：\(message)").font(.system(size: 11)).foregroundStyle(.orange).lineLimit(3)
+                            HStack(spacing: 10) {
+                                Button("重试恢复") { model.retryRecovery(pending.id) }.controlSize(.small)
+                                Button("在 Finder 中显示") { model.revealRecovery(path: pending.recoveryPath) }
+                                    .buttonStyle(.plain).foregroundStyle(.blue)
+                            }.font(.system(size: 11))
+                        }
+                    }
+                } else if !alert.recoveryPath.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(alert.panelEmptyMessage).font(.system(size: 11)).foregroundStyle(.secondary)
+                        Button("在 Finder 中显示") { model.revealRecovery(path: alert.recoveryPath) }
+                            .buttonStyle(.plain).foregroundStyle(.blue).font(.system(size: 11))
                     }
                 }
             }

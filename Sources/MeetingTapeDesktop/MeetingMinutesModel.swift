@@ -59,7 +59,8 @@ final class MeetingMinutesModel: ObservableObject {
     private var committingSessions: Set<String> = []
     private let captions: LiveCaptionModel
     private var preparations: [String: Task<Void, Never>] = [:] { didSet { notifyBusyIfChanged() } }
-    private var acceptingAutomatic = true
+    private(set) var acceptingAutomatic = true
+    var onRecordingCompleted: ((String, Bool) -> Void)?
     private var preserving = false
 
     init(transcription: TranscriptionModel, captions: LiveCaptionModel) {
@@ -167,6 +168,7 @@ final class MeetingMinutesModel: ObservableObject {
     }
 
     func recordingCompleted(sessionID: String, at date: Date) {
+        onRecordingCompleted?(sessionID, acceptingAutomatic)
         guard acceptingAutomatic, let settings = try? TextModelConfiguration().load(), settings.automatic,
               settings.configured, let since = settings.automaticSince, date >= since,
               (try? TranscriptionStore().settings().automatic) == false else { return }

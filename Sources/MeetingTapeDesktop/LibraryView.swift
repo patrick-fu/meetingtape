@@ -116,18 +116,7 @@ struct LibraryView: View {
     private func interruptedBanner(_ alert: InterruptedSessionAlert) -> some View {
         let pending = model.pendingRecoveries.first { $0.sessionID == alert.sessionID }
         let recovered = model.records.contains { $0.snapshot.sessionID == alert.sessionID }
-        let detail: String = {
-            if !alert.hasCommittedAudio {
-                return "中断前尚未提交可恢复音频，已自动清理临时目录。\(alert.reason)"
-            }
-            if recovered {
-                return "已录音频已自动恢复到资料库。\(alert.reason)"
-            }
-            if case .failed(let msg) = pending?.status {
-                return "后台自动恢复失败（\(msg)），恢复材料已保留。\(alert.reason)"
-            }
-            return "已录音频正在后台自动恢复，可立即重新开始录音。\(alert.reason)"
-        }()
+        let detail = alert.bannerDetail(pending: pending, recovered: recovered)
         return HStack(alignment: .center, spacing: 12) {
             Image(systemName: "exclamationmark.octagon.fill").font(.system(size: 15)).foregroundStyle(.red)
             VStack(alignment: .leading, spacing: 3) {

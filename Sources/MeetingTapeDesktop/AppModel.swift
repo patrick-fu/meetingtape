@@ -59,8 +59,16 @@ struct PendingRecovery: Identifiable, Equatable, Sendable {
     let title: String
     var status: PendingRecoveryStatus
     var failureReason: String?
+    var activeAttemptID: UUID? = nil
 
     var date: Date { ISO8601DateFormatter().date(from: startedAt) ?? .distantPast }
+}
+
+enum InterruptedRecoveryDisposition: Equatable, Sendable {
+    case checking
+    case hasCommittedAudio
+    case emptyCleaned
+    case emptyRetained
 }
 
 struct InterruptedSessionAlert: Equatable, Sendable {
@@ -69,6 +77,64 @@ struct InterruptedSessionAlert: Equatable, Sendable {
     let reason: String
     let hasCommittedAudio: Bool
     let recoveryPath: String
+    var disposition: InterruptedRecoveryDisposition
+    var cleanupNote: String?
+
+    init(
+        sessionID: String,
+        title: String,
+        reason: String,
+        hasCommittedAudio: Bool,
+        recoveryPath: String,
+        disposition: InterruptedRecoveryDisposition? = nil,
+        cleanupNote: String? = nil
+    ) {
+        self.sessionID = sessionID
+        self.title = title
+        self.reason = reason
+        self.hasCommittedAudio = hasCommittedAudio
+        self.recoveryPath = recoveryPath
+        self.disposition = disposition ?? (hasCommittedAudio ? .hasCommittedAudio : .emptyCleaned)
+        self.cleanupNote = cleanupNote
+    }
+
+    var panelEmptyMessage: String {
+        switch disposition {
+        case .emptyCleaned:
+            return "中断前没有已提交的录音，临时目录已自动清理。"
+        case .emptyRetained:
+            return "中断前没有已提交的录音，但恢复目录未能自动清理，原材料仍保留。"
+        case .checking:
+            return "正在检查中断前的录音材料…"
+        case .hasCommittedAudio:
+            return "恢复材料仍保留在本地。"
+        }
+    }
+
+    func bannerDetail(pending: PendingRecovery?, recovered: Bool) -> String {
+        switch disposition {
+        case .checking:
+            return "正在检查中断前的录音材料，可立即重新开始录音。\(reason)"
+        case .emptyCleaned:
+            if let cleanupNote {
+                return "中断前尚未提交可恢复音频，临时目录已自动清理。\(cleanupNote) \(reason)"
+            }
+            return "中断前尚未提交可恢复音频，临时目录已自动清理。\(reason)"
+        case .emptyRetained:
+            return "中断前尚未提交可恢复音频，但恢复目录未能自动清理，原材料仍保留。\(reason)"
+        case .hasCommittedAudio:
+            if recovered {
+                return "已录音频已自动恢复到资料库。\(reason)"
+            }
+            if case .failed(let msg) = pending?.status {
+                return "后台自动恢复失败（\(msg)），恢复材料已保留。\(reason)"
+            }
+            if pending == nil {
+                return "恢复材料仍保留在本地。\(reason)"
+            }
+            return "已录音频正在后台自动恢复，可立即重新开始录音。\(reason)"
+        }
+    }
 }
 
 enum RecoveryConcurrencyPolicy: Equatable, Sendable {
@@ -121,6 +187,8 @@ final class AppModel: ObservableObject {
     var onOpenMinutesSettings: (() -> Void)?
     @Published var settingsSection = SettingsSection.models
     private let runRecordingCommand: @Sendable ([String]) async throws -> SessionSnapshot?
+    private let discoverRecoveries: @Sendable ([String]) async -> [RecoveryDirectoryEntry]
+    private let inspectRecovery: @Sendable (String, SessionSnapshot) async -> Result<RecoveryInspection?, Error>
     let transcription: TranscriptionModel
     lazy var minutes = MeetingMinutesModel(transcription: transcription, captions: liveCaptions)
     lazy var settingsPreferences = SettingsPreferences(transcription: transcription)
@@ -158,9 +226,25 @@ final class AppModel: ObservableObject {
          activePollInterval: Duration = .milliseconds(500),
          idleFallbackInterval: Duration = .seconds(30),
          recoveryConcurrencyPolicy: RecoveryConcurrencyPolicy = .concurrentLowPriority,
+         discoverRecoveries: @escaping @Sendable ([String]) async -> [RecoveryDirectoryEntry] = { directories in
+             await Task.detached(priority: .utility) {
+                 RecordingRecovery.discover(in: directories)
+             }.value
+         },
+         inspectRecovery: @escaping @Sendable (String, SessionSnapshot) async -> Result<RecoveryInspection?, Error> = { path, raw in
+             await Task.detached(priority: .utility) {
+                 guard FileManager.default.fileExists(atPath: path) else { return .success(nil) }
+                 if RecordingRecovery.isLocked(directory: path) {
+                     return .success(RecoveryInspection(directory: path, snapshot: raw, audioFrames: 0, timelineFrames: 0, locked: true))
+                 }
+                 return Result { try RecordingRecovery.inspect(directory: path) }
+             }.value
+         },
          runRecordingCommand: @escaping @Sendable ([String]) async throws -> SessionSnapshot? = RecordingClient.defaultCommand) {
         self.liveCaptions = liveCaptions
         self.transcription = transcription
+        self.discoverRecoveries = discoverRecoveries
+        self.inspectRecovery = inspectRecovery
         self.runRecordingCommand = runRecordingCommand
         self.files = files
         self.defaults = defaults
@@ -172,8 +256,10 @@ final class AppModel: ObservableObject {
         outputDirectory = defaults.string(forKey: "outputDirectory")
             ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape").path
         keepRaw = defaults.bool(forKey: "keepRaw")
+        migrateLegacyRecoveryPreferences()
         self.transcription.onStateChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
         self.liveCaptions.onInstallingLocalChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+        self.liveCaptions.onSessionJobsChange = { [weak self] in self?.scheduleNextRecovery() }
     }
 
     deinit {
@@ -286,6 +372,7 @@ final class AppModel: ObservableObject {
         busyObserversBound = true
         transcription.onStateChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
         liveCaptions.onInstallingLocalChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
+        liveCaptions.onSessionJobsChange = { [weak self] in self?.scheduleNextRecovery() }
         minutes.onBusyChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
     }
 
@@ -366,10 +453,10 @@ final class AppModel: ObservableObject {
 
     @discardableResult func flush(preserveTranslations: Bool = false) async -> Bool {
         shuttingDown = true
-        _ = minutes.prepareForExit(preserve: preserveTranslations)
-        onboardingPlayback.stop(); await saveTask?.value
+        onboardingPlayback.stop()
         await recoveryWorkerTask?.value
         await saveTask?.value
+        _ = minutes.prepareForExit(preserve: preserveTranslations)
         let captionsSaved = await liveCaptions.shutdown(preserveTranslations: preserveTranslations)
         let minutesSaved = await minutes.finish(preserve: preserveTranslations)
         if !captionsSaved { errorMessage = liveCaptions.message; onChange?() }
@@ -406,6 +493,7 @@ final class AppModel: ObservableObject {
         do {
             let raw = try await runRecordingCommand(["status", "--json"])
             guard requestedRevision == revision, operation == nil else { return }
+            recordingStatusLoaded = true
             let previous = snapshot
             let nextActive = (raw.map { Self.isLiveState($0.state) } ?? false) ? raw : nil
 
@@ -416,6 +504,7 @@ final class AppModel: ObservableObject {
                     snapshot = nil
                     liveCaptions.observe(raw)
                     await handleFailedSnapshot(raw, wasActive: true, activeSessionTitle: savedTitle)
+                    guard requestedRevision == revision, operation == nil else { return }
                 } else if let raw, raw.state == .completed, raw.sessionID == previous.sessionID {
                     snapshot = nil
                     liveCaptions.observe(raw)
@@ -427,6 +516,7 @@ final class AppModel: ObservableObject {
                     snapshot = nextActive
                     if let raw, raw.state == .failed {
                         await handleFailedSnapshot(raw, wasActive: false, activeSessionTitle: nil)
+                        guard requestedRevision == revision, operation == nil else { return }
                     }
                 }
             } else {
@@ -435,11 +525,11 @@ final class AppModel: ObservableObject {
                     try acceptCompleted(raw)
                 } else if let raw, raw.state == .failed {
                     await handleFailedSnapshot(raw, wasActive: false, activeSessionTitle: nil)
+                    guard requestedRevision == revision, operation == nil else { return }
                 }
             }
 
             if active && showingOnboarding { finishOnboarding() }
-            recordingStatusLoaded = true
 
             if let current = snapshot {
                 if current.sessionID != previous?.sessionID {
@@ -475,163 +565,320 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @discardableResult
+    private func enqueuePendingRecovery(
+        sessionID: String,
+        recoveryPath: String,
+        startedAt: String,
+        committedSeconds: Double,
+        title: String,
+        status: PendingRecoveryStatus,
+        failureReason: String?,
+        allowIgnored: Bool
+    ) -> Bool {
+        let path = Self.standardizedPath(recoveryPath)
+        guard !path.isEmpty else { return false }
+        let activePath = snapshot.map { Self.standardizedPath($0.recoveryPath) }
+        if path == activePath || (!sessionID.isEmpty && snapshot?.sessionID == sessionID) { return false }
+        if !sessionID.isEmpty && records.contains(where: { $0.snapshot.sessionID == sessionID }) { return false }
+        if !allowIgnored && isRecoveryIgnored(path: path, sessionID: sessionID) { return false }
+        if pendingRecoveries.contains(where: { $0.recoveryPath == path || (!sessionID.isEmpty && $0.sessionID == sessionID) }) {
+            return false
+        }
+        let resolvedStatus: PendingRecoveryStatus = (status == .queued && shouldYieldRecovery) ? .waitingForRecordingToFinish : status
+        let item = PendingRecovery(
+            sessionID: sessionID,
+            recoveryPath: path,
+            startedAt: startedAt,
+            committedSeconds: committedSeconds,
+            title: title,
+            status: resolvedStatus,
+            failureReason: failureReason,
+            activeAttemptID: nil
+        )
+        pendingRecoveries.append(item)
+        pendingRecoveries.sort { $0.date > $1.date }
+        return true
+    }
+
+    private func updateInterruptedAlertIfCurrent(
+        sessionID: String,
+        expectedRevision: Int,
+        title: String,
+        reason: String,
+        hasCommittedAudio: Bool,
+        recoveryPath: String,
+        disposition: InterruptedRecoveryDisposition,
+        cleanupNote: String? = nil
+    ) {
+        guard revision == expectedRevision,
+              !active,
+              operation == nil,
+              interruptedAlert?.sessionID == sessionID else { return }
+        interruptedAlert = InterruptedSessionAlert(
+            sessionID: sessionID,
+            title: title,
+            reason: reason,
+            hasCommittedAudio: hasCommittedAudio,
+            recoveryPath: recoveryPath,
+            disposition: disposition,
+            cleanupNote: cleanupNote
+        )
+    }
+
     func scanPendingRecoveries() async {
         let directories = allRecordingDirectories()
-        let entries = await Task.detached(priority: .utility) {
-            RecordingRecovery.discover(in: directories)
-        }.value
+        let entries = await discoverRecoveries(directories)
         let env = hostWatchEnvironment
-        let activePath = snapshot.map { Self.standardizedPath($0.recoveryPath) }
-        let ignored = ignoredRecoveryPaths()
-        var existingPaths = Set(pendingRecoveries.map(\.recoveryPath))
-        var existingSessionIDs = Set(pendingRecoveries.map(\.sessionID))
-        let completedSessionIDs = Set(records.map(\.snapshot.sessionID))
         var changed = false
 
         for entry in entries {
             let path = Self.standardizedPath(entry.directory)
-            if path == activePath || existingPaths.contains(path) || ignored.contains(path) { continue }
+            guard !path.isEmpty else { continue }
+            let activePath = snapshot.map { Self.standardizedPath($0.recoveryPath) }
+            if path == activePath || pendingRecoveries.contains(where: { $0.recoveryPath == path }) { continue }
             switch entry {
             case .valid(let inspection):
                 guard !inspection.locked else { continue }
                 let snap = inspection.snapshot
-                if completedSessionIDs.contains(snap.sessionID) || existingSessionIDs.contains(snap.sessionID) { continue }
+                if isRecoveryIgnored(path: path, sessionID: snap.sessionID) { continue }
+                if snapshot?.sessionID == snap.sessionID { continue }
+                if records.contains(where: { $0.snapshot.sessionID == snap.sessionID }) { continue }
+                if pendingRecoveries.contains(where: { $0.sessionID == snap.sessionID }) { continue }
                 if inspection.isEmpty {
-                    _ = await Task.detached(priority: .utility) {
-                        let paths = try? HostPaths(environment: env)
-                        return (try? HostTransport.removeEmptyRecovery(directory: path, paths: paths)) ?? false
+                    if liveCaptions.hasActiveJob(for: snap.sessionID) { continue }
+                    let cleanupResult: Result<HostTransport.EmptyRecoveryCleanupResult, Error> = await Task.detached(priority: .utility) {
+                        Result {
+                            let paths = try HostPaths(environment: env)
+                            return try HostTransport.removeEmptyRecoveryDetailed(directory: path, paths: paths)
+                        }
                     }.value
-                    clearSessionTitle(for: snap.sessionID)
+                    switch cleanupResult {
+                    case .success(let result) where result.removedDirectory:
+                        clearSessionTitle(for: snap.sessionID)
+                        if let cacheError = result.cacheClearError {
+                            errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
+                        }
+                    case .success:
+                        break
+                    case .failure(let error):
+                        errorMessage = "无法清理空恢复目录：\(error.localizedDescription)"
+                    }
                     continue
                 }
-                let item = PendingRecovery(
+                if enqueuePendingRecovery(
                     sessionID: snap.sessionID,
                     recoveryPath: path,
                     startedAt: snap.startedAt,
                     committedSeconds: Double(inspection.timelineFrames) / 48_000.0,
                     title: defaultTitle(for: snap),
-                    status: shouldYieldRecovery ? .waitingForRecordingToFinish : .queued,
-                    failureReason: snap.failureReason
-                )
-                pendingRecoveries.append(item)
-                existingPaths.insert(path)
-                existingSessionIDs.insert(snap.sessionID)
-                changed = true
+                    status: .queued,
+                    failureReason: snap.failureReason,
+                    allowIgnored: false
+                ) {
+                    changed = true
+                }
             case .unreadable(let directory, let error):
-                let item = PendingRecovery(
+                if isRecoveryIgnored(path: path, sessionID: nil) { continue }
+                if enqueuePendingRecovery(
                     sessionID: URL(fileURLWithPath: directory).lastPathComponent,
                     recoveryPath: path,
                     startedAt: ISO8601DateFormatter().string(from: Date()),
                     committedSeconds: 0,
                     title: "未完成的录音",
                     status: .failed(error),
-                    failureReason: error
-                )
-                pendingRecoveries.append(item)
-                existingPaths.insert(path)
-                changed = true
+                    failureReason: error,
+                    allowIgnored: false
+                ) {
+                    changed = true
+                }
             }
         }
         if changed {
-            pendingRecoveries.sort { $0.date > $1.date }
             scheduleNextRecovery()
         }
     }
 
     private func handleFailedSnapshot(_ raw: SessionSnapshot, wasActive: Bool, activeSessionTitle: String?) async {
         let path = Self.standardizedPath(raw.recoveryPath)
-        guard !path.isEmpty else { return }
-        rememberDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
         let title = activeSessionTitle ?? defaultTitle(for: raw)
         let reason = raw.failureReason ?? "录音会话意外中断"
 
         if !wasActive {
+            guard !path.isEmpty else { return }
+            if isRecoveryIgnored(path: path, sessionID: raw.sessionID) { return }
             if records.contains(where: { $0.snapshot.sessionID == raw.sessionID }) { return }
             if pendingRecoveries.contains(where: { $0.recoveryPath == path || $0.sessionID == raw.sessionID }) { return }
-            if ignoredRecoveryPaths().contains(path) { return }
+        }
+
+        if !path.isEmpty {
+            rememberDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
+        }
+
+        let alertRevision = revision
+        if wasActive {
+            interruptedAlert = InterruptedSessionAlert(
+                sessionID: raw.sessionID,
+                title: title,
+                reason: reason,
+                hasCommittedAudio: raw.committedSeconds > 0,
+                recoveryPath: path,
+                disposition: .checking
+            )
+            panelExpanded = true
         }
 
         let env = hostWatchEnvironment
-        let inspectionResult: Result<RecoveryInspection?, Error> = await Task.detached(priority: .utility) {
-            guard FileManager.default.fileExists(atPath: path) else { return .success(nil) }
-            if RecordingRecovery.isLocked(directory: path) {
-                return .success(RecoveryInspection(directory: path, snapshot: raw, audioFrames: 0, timelineFrames: 0, locked: true))
+        guard !path.isEmpty else {
+            let cacheError: String? = await Task.detached(priority: .utility) {
+                do {
+                    let paths = try HostPaths(environment: env)
+                    try HostTransport.clearFailedCache(sessionID: raw.sessionID, paths: paths)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            if let cacheError {
+                errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
+            } else if errorMessage?.hasPrefix("无法清除上次失败会话缓存：") == true {
+                errorMessage = nil
             }
-            return Result { try RecordingRecovery.inspect(directory: path) }
-        }.value
+            updateInterruptedAlertIfCurrent(
+                sessionID: raw.sessionID,
+                expectedRevision: alertRevision,
+                title: title,
+                reason: reason,
+                hasCommittedAudio: false,
+                recoveryPath: path,
+                disposition: .emptyCleaned,
+                cleanupNote: cacheError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
+            )
+            return
+        }
+
+        let inspectionResult = await inspectRecovery(path, raw)
 
         switch inspectionResult {
         case .success(nil):
-            await Task.detached(priority: .utility) {
-                let paths = try? HostPaths(environment: env)
-                HostTransport.clearFailedCache(sessionID: raw.sessionID, paths: paths)
+            let cacheError: String? = await Task.detached(priority: .utility) {
+                do {
+                    let paths = try HostPaths(environment: env)
+                    try HostTransport.clearFailedCache(sessionID: raw.sessionID, paths: paths)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
             }.value
-            if wasActive {
-                interruptedAlert = InterruptedSessionAlert(
-                    sessionID: raw.sessionID, title: title, reason: reason,
-                    hasCommittedAudio: false, recoveryPath: path
-                )
-                panelExpanded = true
+            if let cacheError {
+                errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
+            } else if errorMessage?.hasPrefix("无法清除上次失败会话缓存：") == true {
+                errorMessage = nil
             }
+            updateInterruptedAlertIfCurrent(
+                sessionID: raw.sessionID,
+                expectedRevision: alertRevision,
+                title: title,
+                reason: reason,
+                hasCommittedAudio: false,
+                recoveryPath: path,
+                disposition: .emptyCleaned,
+                cleanupNote: cacheError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
+            )
         case .success(let inspection?):
+            if !wasActive && isRecoveryIgnored(path: inspection.directory, sessionID: inspection.snapshot.sessionID) {
+                return
+            }
             if inspection.locked { return }
             if inspection.isEmpty {
-                _ = await Task.detached(priority: .utility) {
-                    let paths = try? HostPaths(environment: env)
-                    return (try? HostTransport.removeEmptyRecovery(directory: path, paths: paths)) ?? false
+                if liveCaptions.hasActiveJob(for: raw.sessionID) { return }
+                let cleanupResult: Result<HostTransport.EmptyRecoveryCleanupResult, Error> = await Task.detached(priority: .utility) {
+                    Result {
+                        let paths = try HostPaths(environment: env)
+                        return try HostTransport.removeEmptyRecoveryDetailed(directory: path, paths: paths)
+                    }
                 }.value
-                clearSessionTitle(for: raw.sessionID)
-                if wasActive {
-                    interruptedAlert = InterruptedSessionAlert(
-                        sessionID: raw.sessionID, title: title, reason: reason,
-                        hasCommittedAudio: false, recoveryPath: path
+                switch cleanupResult {
+                case .success(let result) where result.removedDirectory:
+                    clearSessionTitle(for: raw.sessionID)
+                    if let cacheError = result.cacheClearError {
+                        errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
+                    }
+                    updateInterruptedAlertIfCurrent(
+                        sessionID: raw.sessionID,
+                        expectedRevision: alertRevision,
+                        title: title,
+                        reason: reason,
+                        hasCommittedAudio: false,
+                        recoveryPath: path,
+                        disposition: .emptyCleaned,
+                        cleanupNote: result.cacheClearError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
                     )
-                    panelExpanded = true
+                case .success:
+                    updateInterruptedAlertIfCurrent(
+                        sessionID: raw.sessionID,
+                        expectedRevision: alertRevision,
+                        title: title,
+                        reason: reason,
+                        hasCommittedAudio: false,
+                        recoveryPath: path,
+                        disposition: .emptyRetained
+                    )
+                case .failure(let error):
+                    errorMessage = "无法清理空恢复目录：\(error.localizedDescription)"
+                    updateInterruptedAlertIfCurrent(
+                        sessionID: raw.sessionID,
+                        expectedRevision: alertRevision,
+                        title: title,
+                        reason: reason,
+                        hasCommittedAudio: false,
+                        recoveryPath: path,
+                        disposition: .emptyRetained,
+                        cleanupNote: error.localizedDescription
+                    )
                 }
                 return
             }
-            if !pendingRecoveries.contains(where: { $0.recoveryPath == path || $0.sessionID == raw.sessionID }) {
-                let item = PendingRecovery(
-                    sessionID: raw.sessionID,
-                    recoveryPath: path,
-                    startedAt: inspection.snapshot.startedAt,
-                    committedSeconds: Double(inspection.timelineFrames) / 48_000.0,
-                    title: title,
-                    status: shouldYieldRecovery ? .waitingForRecordingToFinish : .queued,
-                    failureReason: reason
-                )
-                pendingRecoveries.insert(item, at: 0)
-                pendingRecoveries.sort { $0.date > $1.date }
-            }
-            if wasActive {
-                interruptedAlert = InterruptedSessionAlert(
-                    sessionID: raw.sessionID, title: title, reason: reason,
-                    hasCommittedAudio: true, recoveryPath: path
-                )
-                panelExpanded = true
-            }
+            _ = enqueuePendingRecovery(
+                sessionID: raw.sessionID,
+                recoveryPath: path,
+                startedAt: inspection.snapshot.startedAt,
+                committedSeconds: Double(inspection.timelineFrames) / 48_000.0,
+                title: title,
+                status: .queued,
+                failureReason: reason,
+                allowIgnored: wasActive
+            )
+            updateInterruptedAlertIfCurrent(
+                sessionID: raw.sessionID,
+                expectedRevision: alertRevision,
+                title: title,
+                reason: reason,
+                hasCommittedAudio: true,
+                recoveryPath: path,
+                disposition: .hasCommittedAudio
+            )
             scheduleNextRecovery()
         case .failure(let error):
-            if !pendingRecoveries.contains(where: { $0.recoveryPath == path || $0.sessionID == raw.sessionID }) {
-                let item = PendingRecovery(
-                    sessionID: raw.sessionID,
-                    recoveryPath: path,
-                    startedAt: raw.startedAt,
-                    committedSeconds: raw.committedSeconds,
-                    title: title,
-                    status: .failed(error.localizedDescription),
-                    failureReason: reason
-                )
-                pendingRecoveries.insert(item, at: 0)
-                pendingRecoveries.sort { $0.date > $1.date }
-            }
-            if wasActive {
-                interruptedAlert = InterruptedSessionAlert(
-                    sessionID: raw.sessionID, title: title, reason: reason,
-                    hasCommittedAudio: true, recoveryPath: path
-                )
-                panelExpanded = true
-            }
+            _ = enqueuePendingRecovery(
+                sessionID: raw.sessionID,
+                recoveryPath: path,
+                startedAt: raw.startedAt,
+                committedSeconds: raw.committedSeconds,
+                title: title,
+                status: .failed(error.localizedDescription),
+                failureReason: reason,
+                allowIgnored: wasActive
+            )
+            updateInterruptedAlertIfCurrent(
+                sessionID: raw.sessionID,
+                expectedRevision: alertRevision,
+                title: title,
+                reason: reason,
+                hasCommittedAudio: true,
+                recoveryPath: path,
+                disposition: .hasCommittedAudio
+            )
         }
     }
 
@@ -651,7 +898,7 @@ final class AppModel: ObservableObject {
             pendingRecoveries[idx].status = .queued
         }
         guard recoveryWorkerTask == nil,
-              pendingRecoveries.contains(where: { $0.status == .queued }) else { return }
+              pendingRecoveries.contains(where: { $0.status == .queued && !liveCaptions.hasActiveJob(for: $0.sessionID) }) else { return }
         recoveryWorkerTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -666,22 +913,39 @@ final class AppModel: ObservableObject {
                     }
                     break
                 }
-                guard let index = self.pendingRecoveries.firstIndex(where: { $0.status == .queued }) else { break }
+                guard let index = self.pendingRecoveries.firstIndex(where: {
+                    $0.status == .queued && !self.liveCaptions.hasActiveJob(for: $0.sessionID)
+                }) else { break }
+                let attemptID = UUID()
                 self.pendingRecoveries[index].status = .recovering
+                self.pendingRecoveries[index].activeAttemptID = attemptID
                 let item = self.pendingRecoveries[index]
                 let destination = self.outputDirectory
+                var settled = false
+                defer {
+                    if !settled,
+                       let currentIdx = self.pendingRecoveries.firstIndex(where: { $0.id == item.id && $0.activeAttemptID == attemptID }) {
+                        self.pendingRecoveries[currentIdx].activeAttemptID = nil
+                        if self.pendingRecoveries[currentIdx].status == .recovering {
+                            self.pendingRecoveries[currentIdx].status = self.shouldYieldRecovery ? .waitingForRecordingToFinish : .queued
+                        }
+                    }
+                }
                 do {
                     try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
                     guard let recovered = try await self.runRecordingCommand(["recover", item.recoveryPath, "--out", destination, "--json"]) else {
                         throw DesktopFailure(message: "未收到录音恢复结果。")
                     }
                     try self.acceptRecovered(recovered, title: item.title)
-                    self.pendingRecoveries.removeAll { $0.id == item.id }
+                    self.pendingRecoveries.removeAll { $0.id == item.id && $0.activeAttemptID == attemptID }
                     self.clearSessionTitle(for: recovered.sessionID)
+                    settled = true
                 } catch {
-                    if let currentIdx = self.pendingRecoveries.firstIndex(where: { $0.id == item.id }) {
+                    if let currentIdx = self.pendingRecoveries.firstIndex(where: { $0.id == item.id && $0.activeAttemptID == attemptID }) {
+                        self.pendingRecoveries[currentIdx].activeAttemptID = nil
                         self.pendingRecoveries[currentIdx].status = .failed(error.localizedDescription)
                     }
+                    settled = true
                 }
             }
         }
@@ -689,19 +953,26 @@ final class AppModel: ObservableObject {
 
     func retryRecovery(_ id: String) {
         guard let idx = pendingRecoveries.firstIndex(where: { $0.id == id }) else { return }
-        guard case .failed = pendingRecoveries[idx].status else { return }
+        guard case .failed = pendingRecoveries[idx].status, pendingRecoveries[idx].activeAttemptID == nil else { return }
         pendingRecoveries[idx].status = shouldYieldRecovery ? .waitingForRecordingToFinish : .queued
         scheduleNextRecovery()
     }
 
     func dismissRecovery(_ id: String) {
         guard let idx = pendingRecoveries.firstIndex(where: { $0.id == id }) else { return }
-        guard case .failed = pendingRecoveries[idx].status else { return }
+        guard case .failed = pendingRecoveries[idx].status, pendingRecoveries[idx].activeAttemptID == nil else { return }
         let removed = pendingRecoveries.remove(at: idx)
         var ignored = ignoredRecoveryPaths()
         if !ignored.contains(removed.recoveryPath) {
             ignored.append(removed.recoveryPath)
             defaults.set(ignored, forKey: "ignoredRecoveryPaths")
+        }
+        if !removed.sessionID.isEmpty, !removed.sessionID.hasSuffix(".recovery") {
+            var ignoredSessions = ignoredRecoverySessionIDs()
+            if !ignoredSessions.contains(removed.sessionID) {
+                ignoredSessions.append(removed.sessionID)
+                defaults.set(ignoredSessions, forKey: "ignoredRecoverySessionIDs")
+            }
         }
         clearSessionTitle(for: removed.sessionID)
     }
@@ -711,7 +982,18 @@ final class AppModel: ObservableObject {
     }
 
     func waitForRecoveriesToSettle() async {
-        await recoveryWorkerTask?.value
+        while true {
+            if let task = recoveryWorkerTask {
+                await task.value
+                continue
+            }
+            if let blocked = pendingRecoveries.first(where: { $0.status == .queued && liveCaptions.hasActiveJob(for: $0.sessionID) }) {
+                await liveCaptions.waitForSessionJobs(for: blocked.sessionID)
+                scheduleNextRecovery()
+                continue
+            }
+            break
+        }
     }
 
     func start() {
@@ -735,6 +1017,8 @@ final class AppModel: ObservableObject {
                 rememberDirectory(destination)
             } catch { errorMessage = error.localizedDescription }
             operation = nil; onChange?()
+            updateMonitoringMode()
+            scheduleNextRecovery()
             await poll()
         }
     }
@@ -833,8 +1117,66 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func migrateLegacyRecoveryPreferences() {
+        if let legacyPath = defaults.string(forKey: "retainedRecoveryPath") {
+            let standardized = Self.standardizedPath(legacyPath)
+            if !standardized.isEmpty {
+                var ignored = ignoredRecoveryPaths()
+                if !ignored.contains(standardized) {
+                    ignored.append(standardized)
+                    defaults.set(ignored, forKey: "ignoredRecoveryPaths")
+                }
+            }
+        }
+        if let legacySession = defaults.string(forKey: "dismissedFailedSession")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacySession.isEmpty {
+            var persisted = (defaults.stringArray(forKey: "ignoredRecoverySessionIDs") ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !persisted.contains(legacySession) {
+                persisted.append(legacySession)
+                defaults.set(persisted, forKey: "ignoredRecoverySessionIDs")
+            }
+        }
+    }
+
     private func ignoredRecoveryPaths() -> [String] {
-        (defaults.stringArray(forKey: "ignoredRecoveryPaths") ?? []).map(Self.standardizedPath)
+        var result: [String] = []
+        for raw in defaults.stringArray(forKey: "ignoredRecoveryPaths") ?? [] {
+            let standardized = Self.standardizedPath(raw)
+            if !standardized.isEmpty, !result.contains(standardized) {
+                result.append(standardized)
+            }
+        }
+        return result
+    }
+
+    private func ignoredRecoverySessionIDs() -> [String] {
+        var result: [String] = []
+        for raw in defaults.stringArray(forKey: "ignoredRecoverySessionIDs") ?? [] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !result.contains(trimmed) {
+                result.append(trimmed)
+            }
+        }
+        if let legacy = defaults.string(forKey: "dismissedFailedSession")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty, !result.contains(legacy) {
+            result.append(legacy)
+        }
+        return result
+    }
+
+    private func isRecoveryIgnored(path: String, sessionID: String?) -> Bool {
+        let standardized = Self.standardizedPath(path)
+        if !standardized.isEmpty, ignoredRecoveryPaths().contains(standardized) {
+            return true
+        }
+        if let sessionID = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sessionID.isEmpty,
+           ignoredRecoverySessionIDs().contains(sessionID) {
+            return true
+        }
+        return false
     }
 
     private func defaultTitle(for value: SessionSnapshot) -> String {

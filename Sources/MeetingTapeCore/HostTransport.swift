@@ -121,11 +121,21 @@ public enum SessionCache {
         let lock = try SessionLock(directory: paths.directory, name: "snapshot.lock", wait: true)
         defer { withExtendedLifetime(lock) {} }
         let file = paths.directory.appendingPathComponent("last-session.json")
-        guard let data = try? Data(contentsOf: file),
-              let previous = try? JSONDecoder().decode(SessionSnapshot.self, from: data),
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        let data: Data
+        do {
+            data = try Data(contentsOf: file)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return
+        }
+        guard let previous = try? JSONDecoder().decode(SessionSnapshot.self, from: data),
               previous.sessionID == sessionID,
               previous.state != .completed else { return }
-        try? FileManager.default.removeItem(at: file)
+        do {
+            try FileManager.default.removeItem(at: file)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
+            return
+        }
     }
 }
 
@@ -229,21 +239,44 @@ public enum HostTransport {
         return snapshot
     }
 
-    @discardableResult
-    public static func removeEmptyRecovery(directory: String, paths: HostPaths? = nil) throws -> Bool {
-        guard let sessionID = try RecordingRecovery.removeEmptyIfUnused(directory: directory) else {
-            return false
+    public struct EmptyRecoveryCleanupResult: Sendable, Equatable {
+        public var removedDirectory: Bool
+        public var sessionID: String?
+        public var cacheClearError: String?
+
+        public init(removedDirectory: Bool, sessionID: String?, cacheClearError: String? = nil) {
+            self.removedDirectory = removedDirectory
+            self.sessionID = sessionID
+            self.cacheClearError = cacheClearError
         }
-        if let resolved = try? paths ?? HostPaths() {
-            try? SessionCache.clear(sessionID: sessionID, paths: resolved)
-        }
-        return true
     }
 
-    public static func clearFailedCache(sessionID: String, paths: HostPaths? = nil) {
-        if let resolved = try? paths ?? HostPaths() {
-            try? SessionCache.clear(sessionID: sessionID, paths: resolved)
+    public static func removeEmptyRecoveryDetailed(directory: String, paths: HostPaths? = nil) throws -> EmptyRecoveryCleanupResult {
+        guard let sessionID = try RecordingRecovery.removeEmptyIfUnused(directory: directory) else {
+            return EmptyRecoveryCleanupResult(removedDirectory: false, sessionID: nil, cacheClearError: nil)
         }
+        var cacheError: String?
+        do {
+            let resolved = try paths ?? HostPaths()
+            try SessionCache.clear(sessionID: sessionID, paths: resolved)
+        } catch {
+            cacheError = error.localizedDescription
+        }
+        return EmptyRecoveryCleanupResult(removedDirectory: true, sessionID: sessionID, cacheClearError: cacheError)
+    }
+
+    @discardableResult
+    public static func removeEmptyRecovery(directory: String, paths: HostPaths? = nil) throws -> Bool {
+        let result = try removeEmptyRecoveryDetailed(directory: directory, paths: paths)
+        if let cacheError = result.cacheClearError {
+            throw HostFailure("failed to clear session cache: \(cacheError)")
+        }
+        return result.removedDirectory
+    }
+
+    public static func clearFailedCache(sessionID: String, paths: HostPaths? = nil) throws {
+        let resolved = try paths ?? HostPaths()
+        try SessionCache.clear(sessionID: sessionID, paths: resolved)
     }
 
     public static func launchHost(executable: URL, configuration: RecordingConfiguration, paths: HostPaths) throws -> SessionSnapshot {
