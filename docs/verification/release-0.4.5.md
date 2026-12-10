@@ -11,3 +11,7 @@
 | --- | --- |
 | `MeetingTape-0.4.5-arm64.dmg` | `3cd8730b22d505f7945e1a8e5659604dabecef05781c5f62c21be6352f064d7b` |
 | `MeetingTape-0.4.5-cli-arm64.tar.gz` | `f6e4dcab90cd5fcc7018aac38a15a5cf9b1dffca252792875b3d2b5d678cd0e1` |
+
+[GitHub Release v0.4.5](https://github.com/patrick-fu/meetingtape/releases/tag/v0.4.5) 的 DMG、CLI 压缩包和校验清单均可匿名下载，下载副本与本地制品逐字节一致。下载的 DMG 再次通过装订票据与 Gatekeeper 检查。
+
+`scripts/update-appcast.py` 核对了 App 内置的 Sparkle 公钥、feed 与 DMG 的 EdDSA 签名，以及条目的版本、build、URL 和文件长度。

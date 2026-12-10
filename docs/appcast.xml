@@ -6,6 +6,26 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>MeetingTape</title>
         <item>
+            <title>0.4.5</title>
+            <pubDate>Thu, 10 Dec 2026 16:42:03 +0800</pubDate>
+            <link>https://patrick-fu.github.io/meetingtape/</link>
+            <sparkle:version>14</sparkle:version>
+            <sparkle:shortVersionString>0.4.5</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## v0.4.5 — 2026-12-10
+
+- Decouple interrupted recording recovery from starting new recordings: historical or background recovery now runs automatically at low QoS in the background with sidebar progress and retry/dismiss cards, while zero-frame empty recovery directories are cleaned safely without blocking.\
+  将异常中断录音的恢复流程与开始新录音彻底解耦：历史或遗留的未完成录音改为在后台低优先级自动恢复并在侧边栏展示进度、重试与忽略卡片，零帧空恢复目录则安全自动清理，不再阻塞发起新录音。
+- Surface non-blocking interruption alerts in both the recording panel and library when an active recording fails mid-session, reconciling recovery state across external CLI completions or session switches while immediately unlocking Start Recording.\
+  当前录音意外中断时，在录音面板与资料库同步给出醒目的非阻塞提醒，并在外部恢复完成或切换会话时自动收敛状态，同时立即解锁“开始录音”。
+- Harden recovery discovery, lock inspection, and empty-directory cleanup with anchored `O_NOFOLLOW` directory handles and non-blocking FIFO checks, unify the primary record action across the window, menu bar, and onboarding, and guard app updates and exit flush against in-flight background recovery.\
+  通过锚定目录与 `O_NOFOLLOW`、非阻塞锁检查加固恢复目录扫描与空目录清理的安全性，统一主窗口、菜单栏与引导页的主录音按钮状态，并在应用更新安装与退出落盘前等待后台恢复完成。
+
+]]></description>
+            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.5/MeetingTape-0.4.5-arm64.dmg" length="9032670" type="application/octet-stream" sparkle:edSignature="NSrV65SMPTYpMocJVGM54d3RAfXuD66dlMzior+7wV8yjzq01C9CUGJQuW7i1bh8iVAj40h9GIyaBhnB6n+uAg=="/>
+        </item>
+        <item>
             <title>0.4.4</title>
             <pubDate>Wed, 09 Dec 2026 01:12:34 +0800</pubDate>
             <link>https://patrick-fu.github.io/meetingtape/</link>
@@ -43,29 +63,9 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ]]></description>
             <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.3/MeetingTape-0.4.3-arm64.dmg" length="8380735" type="application/octet-stream" sparkle:edSignature="Rb3t1+zlMK9FFTzDTA8n1HT7a6MS9JorR3YBDdbYqII5GCLQ0/73DIIV+TTY5xWZR7cMsYgsRPwAlFUFuu73Dw=="/>
         </item>
-        <item>
-            <title>0.4.2</title>
-            <pubDate>Mon, 30 Nov 2026 00:17:02 +0800</pubDate>
-            <link>https://patrick-fu.github.io/meetingtape/</link>
-            <sparkle:version>11</sparkle:version>
-            <sparkle:shortVersionString>0.4.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[## v0.4.2 — 2026-11-30
-
-- Short-circuit pure digital-silence chunks (peak <= -80.8 dBFS) before invoking local transcription models, while preserving valid sub-sample tail slices on 48/44.1 kHz recordings and rejecting unexpected zero-frame audio output.\
-  本地转写前跳过纯数字静音块（峰值 <= -80.8 dBFS），避免静音触发 MOSS 幻觉循环与误报部分完成；同时正确处理 48/44.1 kHz 短尾块并拒绝异常零帧输出。
-- Strip leaked MOSS structural tags and discard tag-only parsed segments while preserving literal bracketed text, recovering unfinished trailing speech at chunk precision, and validating clipped segment ranges.\
-  清理 MOSS 泄漏的结构标签并过滤仅含标签的解析段，同时保留正文中的字面方括号内容、在块级精度下恢复未闭合尾句，并校验裁剪后的时间段范围。
-- Scope failed and partial model alerts in the transcript view to the currently selected model tab, keeping an orange warning badge on unselected tabs and resetting view state when switching tasks.\
-  转写详情页的失败与部分完成告警仅展示当前选中模型，未选中模型保留橙色提示角标，切换任务时自动重置阅读与展开状态。
-
-]]></description>
-            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.2/MeetingTape-0.4.2-arm64.dmg" length="8358194" type="application/octet-stream" sparkle:edSignature="TyLO8f/TFDx8ezTr9cWJ+6qyE+er3npKTnhOsQwkh2+y5sGoTo7OIaIr9rxt5v3eyiKdpj1HNkZtwA6kKYzDDA=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: ZWP9TA19m+lMUEP0B1MTTLfgWwQEvbEoE2JAAGFHsv+DzAx+91ABkVEx/24coZS/Vftil6g3M6N+lYTy9NmJCg==
-length: 5902
+edSignature: Hfhv9zS6IT06ncyDLkKkiGZv7TlCpgWx9EB1//Iwdkg4BN3JzgsBD9iVrF1KmbmtmHXA4/KCJEWeFJmlNSxkAQ==
+length: 6252
 -->
