@@ -12,6 +12,10 @@ struct LibraryView: View {
             VStack(spacing: 0) {
                 toolbar
                 Divider()
+                if let alert = model.interruptedAlert {
+                    interruptedBanner(alert)
+                    Divider()
+                }
                 if model.showingOnboarding {
                     OnboardingView(model: model, updater: updater)
                 } else if let item = model.selected {
@@ -50,21 +54,97 @@ struct LibraryView: View {
     }
 
     private var toolbar: some View {
-        HStack {
+        let action = model.primaryRecordAction
+        return HStack {
             Text("资料库").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
             Spacer()
-            if model.active { Circle().fill(.red.opacity(0.75)).frame(width: 5, height: 5); Text(recordingTime(model.snapshot?.elapsedSeconds ?? 0)).monospacedDigit().font(.system(size: 11)).foregroundStyle(.secondary) }
+            if case .showPanel(let elapsed) = action {
+                Circle().fill(.red.opacity(0.75)).frame(width: 5, height: 5)
+                Text(recordingTime(elapsed)).monospacedDigit().font(.system(size: 11)).foregroundStyle(.secondary)
+            }
             Button {
-                if model.active { model.panelExpanded = true; model.onShowRecordingPanel?(); model.onChange?() } else { model.start() }
+                switch action {
+                case .start:
+                    model.start()
+                case .showPanel:
+                    model.panelExpanded = true; model.onShowRecordingPanel?(); model.onChange?()
+                case .busy:
+                    break
+                }
             } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: model.active ? "pip" : "record.circle")
-                    Text(model.active ? "显示录音窗口" : model.operation ?? "开始录音")
-                }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 13).padding(.vertical, 8)
-                    .background(model.active ? Color.primary.opacity(0.05) : Color.accentColor).foregroundStyle(model.active ? Color.primary : .white).clipShape(RoundedRectangle(cornerRadius: 8))
-            }.buttonStyle(.plain).disabled(model.operation != nil || model.snapshot?.state == .failed)
+                    switch action {
+                    case .start:
+                        Image(systemName: "record.circle")
+                    case .showPanel:
+                        Image(systemName: "pip")
+                    case .busy:
+                        ProgressView().controlSize(.small).scaleEffect(0.7).accessibilityHidden(true)
+                    }
+                    Text(action.libraryButtonTitle)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 13).padding(.vertical, 8)
+                .background(toolbarButtonBackground(for: action))
+                .foregroundStyle(toolbarButtonForeground(for: action))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .opacity(action.isBusy ? 0.6 : 1)
+            }
+            .buttonStyle(.plain)
+            .disabled(action.isBusy)
+            .accessibilityLabel(action.libraryButtonTitle)
             Button { model.onOpenSettings?() } label: { Image(systemName: "slider.horizontal.3").frame(width: 28, height: 30) }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("设置")
         }.padding(.horizontal, 24).frame(height: 58)
+    }
+
+    private func toolbarButtonBackground(for action: PrimaryRecordAction) -> Color {
+        switch action {
+        case .start: return Color.accentColor
+        case .showPanel: return Color.primary.opacity(0.05)
+        case .busy: return Color.primary.opacity(0.08)
+        }
+    }
+
+    private func toolbarButtonForeground(for action: PrimaryRecordAction) -> Color {
+        switch action {
+        case .start: return .white
+        case .showPanel: return .primary
+        case .busy: return .secondary
+        }
+    }
+
+    private func interruptedBanner(_ alert: InterruptedSessionAlert) -> some View {
+        let pending = model.pendingRecoveries.first { $0.sessionID == alert.sessionID }
+        let recovered = model.records.contains { $0.snapshot.sessionID == alert.sessionID }
+        let detail: String = {
+            if !alert.hasCommittedAudio {
+                return "中断前尚未提交可恢复音频，已自动清理临时目录。\(alert.reason)"
+            }
+            if recovered {
+                return "已录音频已自动恢复到资料库。\(alert.reason)"
+            }
+            if case .failed(let msg) = pending?.status {
+                return "后台自动恢复失败（\(msg)），恢复材料已保留。\(alert.reason)"
+            }
+            return "已录音频正在后台自动恢复，可立即重新开始录音。\(alert.reason)"
+        }()
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "exclamationmark.octagon.fill").font(.system(size: 15)).foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("录音「\(alert.title)」意外中断").font(.system(size: 12, weight: .semibold))
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Button("重新开始录音") { model.start() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!model.canStart)
+            Button { model.dismissInterruptedAlert() } label: {
+                Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(.secondary)
+            }.buttonStyle(.plain).accessibilityLabel("关闭中断提示")
+        }
+        .padding(.horizontal, 18).padding(.vertical, 12)
+        .background(Color.red.opacity(0.08))
     }
 
     private var sidebar: some View {
@@ -94,6 +174,9 @@ struct LibraryView: View {
             }
             ScrollView {
                 LazyVStack(spacing: 3) {
+                    ForEach(model.pendingRecoveries) { pending in
+                        pendingRecoveryRow(pending)
+                    }
                     ForEach(model.visibleRecords) { item in
                         Button { model.select(item.id) } label: {
                             HStack(spacing: 10) {
@@ -120,6 +203,58 @@ struct LibraryView: View {
                 HStack(spacing: 8) { Image(systemName: "folder"); Text(URL(fileURLWithPath: model.outputDirectory).lastPathComponent).lineLimit(1); Spacer(); Image(systemName: "chevron.up.chevron.down").font(.system(size: 8)) }.font(.system(size: 11)).foregroundStyle(.secondary).padding(17)
             }.buttonStyle(.plain).disabled(model.active || model.operation != nil).accessibilityLabel("选择录音保存位置")
         }.background(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+    }
+
+    @ViewBuilder
+    private func pendingRecoveryRow(_ item: PendingRecovery) -> some View {
+        switch item.status {
+        case .queued, .recovering, .waitingForRecordingToFinish:
+            let subtitle: String = {
+                switch item.status {
+                case .recovering: return "后台自动恢复中 · \(recordingTime(item.committedSeconds))"
+                case .waitingForRecordingToFinish: return "录音结束后自动恢复 · \(recordingTime(item.committedSeconds))"
+                case .queued: return "等待自动恢复 · \(recordingTime(item.committedSeconds))"
+                case .failed: return ""
+                }
+            }()
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small).scaleEffect(0.72).frame(width: 29, height: 31)
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(item.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 11)
+            .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(item.title)，\(subtitle)")
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(.orange)
+                    Text(item.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if item.committedSeconds > 0 {
+                        Text(recordingTime(item.committedSeconds)).font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                Text("自动恢复失败：\(message)").font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(3)
+                HStack(spacing: 8) {
+                    Button("重试") { model.retryRecovery(item.id) }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("在 Finder 中显示") { model.revealRecovery(path: item.recoveryPath) }
+                        .buttonStyle(.plain).foregroundStyle(.blue)
+                    Spacer(minLength: 0)
+                    Button("忽略") { model.dismissRecovery(item.id) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }.font(.system(size: 10))
+            }
+            .padding(10)
+            .background(Color.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.24), lineWidth: 0.7))
+        }
     }
 
     private func filterButton(_ key: String, _ title: String, _ symbol: String) -> some View {

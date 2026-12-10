@@ -35,7 +35,7 @@ public struct RecordingInterval: Codable, Sendable, Equatable {
     }
 }
 
-public struct SessionSnapshot: Codable, Sendable {
+public struct SessionSnapshot: Codable, Sendable, Equatable {
     public var schemaVersion = 1
     public var sessionID: String
     public var processID: Int32

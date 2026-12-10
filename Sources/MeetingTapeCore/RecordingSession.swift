@@ -494,6 +494,23 @@ public enum RecordingRecovery {
         try RecoveryStore.hasCommittedTimeline(directory: URL(fileURLWithPath: directory))
     }
 
+    public static func isLocked(directory: String) -> Bool {
+        RecoveryStore.isLocked(directory: URL(fileURLWithPath: directory))
+    }
+
+    public static func inspect(directory: String) throws -> RecoveryInspection {
+        try RecoveryStore.inspect(directory: URL(fileURLWithPath: directory))
+    }
+
+    @discardableResult
+    public static func removeEmptyIfUnused(directory: String) throws -> String? {
+        try RecoveryStore.removeEmptyIfUnused(directory: URL(fileURLWithPath: directory))
+    }
+
+    public static func discover(in directories: [String]) -> [RecoveryDirectoryEntry] {
+        RecoveryStore.discover(in: directories)
+    }
+
     public static func recover(directory: String, outputDirectory: String) throws -> SessionSnapshot {
         try RecordingSession.validateOutput(outputDirectory)
         return try RecoveryStore.recover(directory: URL(fileURLWithPath: directory), outputDirectory: URL(fileURLWithPath: outputDirectory))

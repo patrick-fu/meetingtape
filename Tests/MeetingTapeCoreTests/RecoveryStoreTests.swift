@@ -129,3 +129,126 @@ import Testing
     try Data("invalid".utf8).write(to: manifest)
     #expect(throws: (any Error).self) { try RecordingRecovery.hasCommittedTimeline(directory: directory.path) }
 }
+
+
+@Test func recoveryInspectDetectsLockAndTimelineFrames() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-inspect-\(UUID().uuidString)")
+    let directory = root.appendingPathComponent(".meetingtape-test1.recovery")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var snapshot = SessionSnapshot(sessionID: "inspect-session", recoveryPath: directory.path)
+    do {
+        let store = try RecoveryStore(directory: directory, keepRaw: false, snapshot: snapshot)
+        let locked = try RecordingRecovery.inspect(directory: directory.path)
+        #expect(locked.locked == true)
+        #expect(locked.isEmpty == true)
+        #expect(RecordingRecovery.isLocked(directory: directory.path) == true)
+        try store.append(stereo: Array(repeating: 0.1, count: 960), rawMicrophone: nil, at: 0)
+        snapshot.elapsedSeconds = 0.01
+        try store.checkpoint(snapshot)
+    }
+    let unlocked = try RecordingRecovery.inspect(directory: directory.path)
+    #expect(unlocked.locked == false)
+    #expect(unlocked.isEmpty == false)
+    #expect(unlocked.hasCommittedTimeline == true)
+    #expect(unlocked.timelineFrames == 480)
+    #expect(unlocked.audioFrames == 480)
+    #expect(unlocked.snapshot.sessionID == "inspect-session")
+}
+
+@Test func removeEmptyIfUnusedEnforcesLockEmptyAndNoExtraFiles() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-empty-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // 1. Locked empty directory must NOT be removed
+    let lockedDir = root.appendingPathComponent(".meetingtape-locked.recovery")
+    try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+    let lockedSnap = SessionSnapshot(sessionID: "locked-session", recoveryPath: lockedDir.path)
+    let activeStore = try RecoveryStore(directory: lockedDir, keepRaw: false, snapshot: lockedSnap)
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: lockedDir.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: lockedDir.path))
+    withExtendedLifetime(activeStore) {}
+
+    // 2. Unlocked 0-frame directory with no extra files IS removed cleanly
+    let emptyDir = root.appendingPathComponent(".meetingtape-empty.recovery")
+    try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+    do {
+        let snap = SessionSnapshot(sessionID: "empty-session", recoveryPath: emptyDir.path)
+        _ = try RecoveryStore(directory: emptyDir, keepRaw: false, snapshot: snap)
+    }
+    let removedID = try RecordingRecovery.removeEmptyIfUnused(directory: emptyDir.path)
+    #expect(removedID == "empty-session")
+    #expect(!FileManager.default.fileExists(atPath: emptyDir.path))
+
+    // 3. Non-empty directory (timelineFrames > 0) must NEVER be removed
+    let audioDir = root.appendingPathComponent(".meetingtape-audio.recovery")
+    try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+    do {
+        var snap = SessionSnapshot(sessionID: "audio-session", recoveryPath: audioDir.path)
+        let store = try RecoveryStore(directory: audioDir, keepRaw: false, snapshot: snap)
+        try store.append(stereo: Array(repeating: 0.1, count: 960), rawMicrophone: nil, at: 0)
+        snap.elapsedSeconds = 0.01
+        try store.checkpoint(snap)
+    }
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: audioDir.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: audioDir.path))
+
+    // 4. Empty directory containing unexpected extra file must NOT be removed
+    let extraDir = root.appendingPathComponent(".meetingtape-extra.recovery")
+    try FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
+    do {
+        let snap = SessionSnapshot(sessionID: "extra-session", recoveryPath: extraDir.path)
+        _ = try RecoveryStore(directory: extraDir, keepRaw: false, snapshot: snap)
+    }
+    try Data("keep".utf8).write(to: extraDir.appendingPathComponent("notes.txt"))
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: extraDir.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: extraDir.appendingPathComponent("notes.txt").path))
+}
+
+@Test func discoverSkipsLockedAndHostTransportClearsMatchingFailedCache() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-discover-\(UUID().uuidString)")
+    let stateDir = root.appendingPathComponent("state")
+    let outDir = root.appendingPathComponent("out")
+    try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let lockedDir = outDir.appendingPathComponent(".meetingtape-live.recovery")
+    let orphanDir = outDir.appendingPathComponent(".meetingtape-orphan.recovery")
+    let emptyDir = outDir.appendingPathComponent(".meetingtape-empty.recovery")
+    for d in [lockedDir, orphanDir, emptyDir] {
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+
+    let liveStore = try RecoveryStore(directory: lockedDir, keepRaw: false,
+                                      snapshot: SessionSnapshot(sessionID: "live", recoveryPath: lockedDir.path))
+    do {
+        var snap = SessionSnapshot(sessionID: "orphan", recoveryPath: orphanDir.path)
+        let store = try RecoveryStore(directory: orphanDir, keepRaw: false, snapshot: snap)
+        try store.append(stereo: Array(repeating: 0.2, count: 960), rawMicrophone: nil, at: 0)
+        snap.elapsedSeconds = 0.01
+        try store.checkpoint(snap)
+    }
+    var emptySnap = SessionSnapshot(sessionID: "empty", recoveryPath: emptyDir.path)
+    emptySnap.state = .failed
+    do {
+        _ = try RecoveryStore(directory: emptyDir, keepRaw: false, snapshot: emptySnap)
+    }
+
+    let entries = RecordingRecovery.discover(in: [outDir.path])
+    let validIDs = entries.compactMap { entry -> String? in
+        if case .valid(let insp) = entry { return insp.snapshot.sessionID }
+        return nil
+    }
+    #expect(Set(validIDs) == Set(["orphan", "empty"]))
+    withExtendedLifetime(liveStore) {}
+
+    // Verify HostTransport.removeEmptyRecovery clears matching last-session.json
+    let paths = try HostPaths(environment: ["MEETINGTAPE_STATE_DIR": stateDir.path])
+    try SessionCache.store(emptySnap, paths: paths)
+    #expect(try HostTransport.querySnapshot(.status, paths: paths)?.sessionID == "empty")
+    #expect(try HostTransport.removeEmptyRecovery(directory: emptyDir.path, paths: paths) == true)
+    #expect(!FileManager.default.fileExists(atPath: emptyDir.path))
+    #expect(try HostTransport.querySnapshot(.status, paths: paths) == nil)
+}

@@ -116,6 +116,17 @@ public enum SessionCache {
         try JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
+
+    public static func clear(sessionID: String, paths: HostPaths) throws {
+        let lock = try SessionLock(directory: paths.directory, name: "snapshot.lock", wait: true)
+        defer { withExtendedLifetime(lock) {} }
+        let file = paths.directory.appendingPathComponent("last-session.json")
+        guard let data = try? Data(contentsOf: file),
+              let previous = try? JSONDecoder().decode(SessionSnapshot.self, from: data),
+              previous.sessionID == sessionID,
+              previous.state != .completed else { return }
+        try? FileManager.default.removeItem(at: file)
+    }
 }
 
 public enum HostTransport {
@@ -216,6 +227,23 @@ public enum HostTransport {
             try? SessionCache.store(snapshot, paths: resolved, replacing: snapshot.sessionID)
         }
         return snapshot
+    }
+
+    @discardableResult
+    public static func removeEmptyRecovery(directory: String, paths: HostPaths? = nil) throws -> Bool {
+        guard let sessionID = try RecordingRecovery.removeEmptyIfUnused(directory: directory) else {
+            return false
+        }
+        if let resolved = try? paths ?? HostPaths() {
+            try? SessionCache.clear(sessionID: sessionID, paths: resolved)
+        }
+        return true
+    }
+
+    public static func clearFailedCache(sessionID: String, paths: HostPaths? = nil) {
+        if let resolved = try? paths ?? HostPaths() {
+            try? SessionCache.clear(sessionID: sessionID, paths: resolved)
+        }
     }
 
     public static func launchHost(executable: URL, configuration: RecordingConfiguration, paths: HostPaths) throws -> SessionSnapshot {

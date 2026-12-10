@@ -77,19 +77,30 @@ func idleAppModelSpawnsZeroSubprocessesAndWakesOnDirectoryChange() async throws 
     #expect(await transcription.worker.refreshCount == refreshesAfterLaunch)
     #expect(keychainChecks.value == 1)
 
-    // Simulate external CLI writing a failed/active session marker to the watched state directory.
+    // Simulate external CLI writing a failed session marker to the watched state directory.
+    // Non-blocking recovery keeps model.snapshot == nil while waking AppModel via DirectoryWatcher.
     let paths = try HostPaths(environment: env)
-    var external = SessionSnapshot(recoveryPath: root.appendingPathComponent("ext-recovery").path)
+    let extRecDir = root.appendingPathComponent(".meetingtape-ext.recovery")
+    try FileManager.default.createDirectory(at: extRecDir, withIntermediateDirectories: true)
+    var external = SessionSnapshot(recoveryPath: extRecDir.path)
     external.state = .failed
     external.failureReason = "external cli marker"
+    do {
+        let store = try RecoveryStore(directory: extRecDir, keepRaw: false, snapshot: external)
+        try store.append(stereo: Array(repeating: 0.1, count: 960), rawMicrophone: nil, at: 0)
+        external.elapsedSeconds = 0.01
+        try store.checkpoint(external)
+    }
     try SessionCache.store(external, paths: paths)
 
     let wakeDeadline = clock.now.advanced(by: .seconds(2))
-    while model.pollCount == pollsAfterLaunch && clock.now < wakeDeadline {
+    while (model.pollCount == pollsAfterLaunch || (model.pendingRecoveries.isEmpty && !model.records.contains { $0.snapshot.sessionID == external.sessionID })) && clock.now < wakeDeadline {
         try await Task.sleep(for: .milliseconds(20))
     }
     #expect(model.pollCount > pollsAfterLaunch)
-    #expect(model.snapshot?.sessionID == external.sessionID)
+    #expect(model.snapshot == nil)
+    #expect(model.canStart == true)
+    #expect(model.pendingRecoveries.contains { $0.sessionID == external.sessionID } || model.records.contains { $0.snapshot.sessionID == external.sessionID })
 }
 
 @Test func transcriptionWorkerCachesTranscriptResultsAndKeychainState() async throws {
@@ -303,16 +314,27 @@ func directoryWatcherAndModelsSelfHealAfterDirectoryDeleteAndRecreate() async th
     try await Task.sleep(for: .milliseconds(150))
 
     let paths = try HostPaths(environment: env)
-    var external = SessionSnapshot(recoveryPath: root.appendingPathComponent("rebind-recovery").path)
+    let rebindDir = root.appendingPathComponent(".meetingtape-rebind.recovery")
+    try FileManager.default.createDirectory(at: rebindDir, withIntermediateDirectories: true)
+    var external = SessionSnapshot(recoveryPath: rebindDir.path)
     external.state = .failed
     external.failureReason = "post-recreate marker"
+    do {
+        let store = try RecoveryStore(directory: rebindDir, keepRaw: false, snapshot: external)
+        try store.append(stereo: Array(repeating: 0.1, count: 960), rawMicrophone: nil, at: 0)
+        external.elapsedSeconds = 0.01
+        try store.checkpoint(external)
+    }
+    let pollsBeforeRecreateWrite = model.pollCount
     try SessionCache.store(external, paths: paths)
 
     let appWakeDeadline = clock.now.advanced(by: .seconds(2))
-    while model.snapshot?.sessionID != external.sessionID && clock.now < appWakeDeadline {
+    while (model.pollCount == pollsBeforeRecreateWrite || (model.pendingRecoveries.isEmpty && !model.records.contains { $0.snapshot.sessionID == external.sessionID })) && clock.now < appWakeDeadline {
         try await Task.sleep(for: .milliseconds(25))
     }
-    #expect(model.snapshot?.sessionID == external.sessionID)
+    #expect(model.pollCount > pollsBeforeRecreateWrite)
+    #expect(model.snapshot == nil)
+    #expect(model.pendingRecoveries.contains { $0.sessionID == external.sessionID } || model.records.contains { $0.snapshot.sessionID == external.sessionID })
 
     // Delete and recreate transcriptionDir; TranscriptionModel watcher must self-heal and wake.
     try FileManager.default.removeItem(at: transcriptionDir)

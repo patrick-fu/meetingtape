@@ -2,6 +2,37 @@ import AVFoundation
 import Darwin
 import Foundation
 
+public struct RecoveryInspection: Sendable, Equatable {
+    public var directory: String
+    public var snapshot: SessionSnapshot
+    public var audioFrames: Int64
+    public var timelineFrames: Int64
+    public var locked: Bool
+
+    public var isEmpty: Bool { timelineFrames == 0 && audioFrames == 0 }
+    public var hasCommittedTimeline: Bool { timelineFrames > 0 }
+
+    public init(directory: String, snapshot: SessionSnapshot, audioFrames: Int64, timelineFrames: Int64, locked: Bool) {
+        self.directory = directory
+        self.snapshot = snapshot
+        self.audioFrames = audioFrames
+        self.timelineFrames = timelineFrames
+        self.locked = locked
+    }
+}
+
+public enum RecoveryDirectoryEntry: Sendable, Equatable {
+    case valid(RecoveryInspection)
+    case unreadable(directory: String, error: String)
+
+    public var directory: String {
+        switch self {
+        case .valid(let inspection): return inspection.directory
+        case .unreadable(let directory, _): return directory
+        }
+    }
+}
+
 final class RecoveryStore {
     private struct Span: Codable {
         var startFrame: Int64
@@ -210,6 +241,100 @@ final class RecoveryStore {
         let fd = try openDirectory(directory)
         defer { close(fd) }
         return try readManifest(in: fd, directory: directory).timelineFrames > 0
+    }
+
+    static func isLocked(directory: URL) -> Bool {
+        let directory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        guard let directoryFD = try? openDirectory(directory) else { return false }
+        defer { close(directoryFD) }
+        return checkLocked(in: directoryFD)
+    }
+
+    static func inspect(directory: URL) throws -> RecoveryInspection {
+        let directory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let directoryFD = try openDirectory(directory)
+        defer { close(directoryFD) }
+        let locked = checkLocked(in: directoryFD)
+        let manifest = try readManifest(in: directoryFD, directory: directory)
+        return RecoveryInspection(
+            directory: directory.path,
+            snapshot: manifest.snapshot,
+            audioFrames: manifest.audioFrames,
+            timelineFrames: manifest.timelineFrames,
+            locked: locked
+        )
+    }
+
+    /// Atomically removes a recovery directory if and only if:
+    /// 1. Nobody holds `writer.lock` (exclusive non-blocking flock succeeds);
+    /// 2. `manifest.json` is valid and has `timelineFrames == 0 && audioFrames == 0 && spans.isEmpty`;
+    /// 3. No unexpected user files exist inside the recovery directory.
+    /// Returns the removed sessionID if cleaned up, or `nil` if locked / non-empty / skipped.
+    static func removeEmptyIfUnused(directory: URL) throws -> String? {
+        let directory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let directoryFD = try openDirectory(directory)
+        var lockFD: Int32 = -1
+        do {
+            lockFD = try acquireLock(directoryFD, directory: directory)
+        } catch {
+            close(directoryFD)
+            return nil
+        }
+        defer {
+            close(lockFD)
+            close(directoryFD)
+        }
+        let manifest = try readManifest(in: directoryFD, directory: directory)
+        guard manifest.timelineFrames == 0, manifest.audioFrames == 0, manifest.spans.isEmpty else {
+            return nil
+        }
+        let allowedFiles: Set<String> = ["audio.caf", "microphone.caf", "manifest.json", "writer.lock"]
+        let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        guard entries.allSatisfy({ allowedFiles.contains($0) }) else {
+            return nil
+        }
+        for name in ["audio.caf", "microphone.caf", "manifest.json", "writer.lock"] {
+            unlinkat(directoryFD, name, 0)
+        }
+        guard rmdir(directory.path) == 0 || errno == ENOENT else {
+            throw error("Cannot remove empty recovery directory: \(systemReason())", directory: directory)
+        }
+        return manifest.snapshot.sessionID
+    }
+
+    static func discover(in directories: [String]) -> [RecoveryDirectoryEntry] {
+        let fileManager = FileManager.default
+        var seen: Set<String> = []
+        var results: [RecoveryDirectoryEntry] = []
+        for rawDir in Set(directories) where !rawDir.isEmpty {
+            let root = URL(fileURLWithPath: rawDir, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+            guard let children = try? fileManager.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                options: []
+            ) else { continue }
+            for child in children {
+                let name = child.lastPathComponent
+                guard name.hasPrefix(".meetingtape-"), name.hasSuffix(".recovery") else { continue }
+                let resolved = child.standardizedFileURL.resolvingSymlinksInPath()
+                guard seen.insert(resolved.path).inserted else { continue }
+                guard (try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                if isLocked(directory: resolved) { continue }
+                do {
+                    let inspection = try inspect(directory: resolved)
+                    if inspection.locked { continue }
+                    results.append(.valid(inspection))
+                } catch {
+                    // Avoid false positives on a freshly created directory before its first manifest write.
+                    if let modified = try? resolved.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                       Date().timeIntervalSince(modified) < 5 {
+                        continue
+                    }
+                    results.append(.unreadable(directory: resolved.path, error: String(describing: error)))
+                }
+            }
+        }
+        return results.sorted { $0.directory < $1.directory }
     }
 
     static func recover(directory: URL, outputDirectory: URL) throws -> SessionSnapshot {
@@ -463,6 +588,17 @@ final class RecoveryStore {
         let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw error("Cannot open the existing directory: \(systemReason())", directory: directory) }
         return fd
+    }
+
+    private static func checkLocked(in directoryFD: Int32) -> Bool {
+        let fd = openat(directoryFD, "writer.lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            flock(fd, LOCK_UN)
+            return false
+        }
+        return errno == EWOULDBLOCK
     }
 
     private static func acquireLock(_ directoryFD: Int32, directory: URL) throws -> Int32 {

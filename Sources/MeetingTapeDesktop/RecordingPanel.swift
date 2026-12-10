@@ -147,17 +147,19 @@ private struct RecordingPanelView: View {
         return missing.joined(separator: "、") + "中断，正在重连"
     }
 
+    private var isExpandedLayout: Bool { model.panelExpanded || showingInterruptedAlert }
+
     var body: some View {
         Group {
-            if model.panelExpanded { expanded } else { compact }
+            if isExpandedLayout { expanded } else { compact }
         }
-        .frame(width: model.panelExpanded ? 380 : 196, height: model.panelExpanded ? 320 : captions.compactHeight)
-        .background(.background.opacity(0.97), in: RoundedRectangle(cornerRadius: model.panelExpanded ? 16 : 12))
-        .overlay(RoundedRectangle(cornerRadius: model.panelExpanded ? 16 : 12).stroke(Color.primary.opacity(0.10), lineWidth: 0.7))
-        .clipShape(RoundedRectangle(cornerRadius: model.panelExpanded ? 16 : 12))
-        .overlay(alignment: model.panelExpanded ? .bottomLeading : .topLeading) {
-            PanelDragRegion().frame(width: model.panelExpanded ? 125 : 100, height: model.panelExpanded ? 40 : 25)
-                .padding(.leading, 10).padding(model.panelExpanded ? .bottom : .top, 3)
+        .frame(width: isExpandedLayout ? 380 : 196, height: isExpandedLayout ? 320 : captions.compactHeight)
+        .background(.background.opacity(0.97), in: RoundedRectangle(cornerRadius: isExpandedLayout ? 16 : 12))
+        .overlay(RoundedRectangle(cornerRadius: isExpandedLayout ? 16 : 12).stroke(Color.primary.opacity(0.10), lineWidth: 0.7))
+        .clipShape(RoundedRectangle(cornerRadius: isExpandedLayout ? 16 : 12))
+        .overlay(alignment: isExpandedLayout ? .bottomLeading : .topLeading) {
+            PanelDragRegion().frame(width: isExpandedLayout ? 125 : 100, height: isExpandedLayout ? 40 : 25)
+                .padding(.leading, 10).padding(isExpandedLayout ? .bottom : .top, 3)
         }
     }
 
@@ -192,23 +194,36 @@ private struct RecordingPanelView: View {
         }
     }
 
+    private var showingInterruptedAlert: Bool {
+        !model.active && model.operation == nil && model.interruptedAlert != nil
+    }
+
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
-                Circle().fill(.red.opacity(0.6)).frame(width: 4, height: 4)
-                TextField("新录音", text: $model.activeTitle).font(.system(size: 12, weight: .medium))
-                    .textFieldStyle(.plain).disabled(stopping).accessibilityLabel("正在录制的标题")
-                Spacer(minLength: 4)
-                Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(captions.finalText, forType: .string) } label: {
-                    Image(systemName: "doc.on.doc").frame(width: 24, height: 24)
-                }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
-                    .disabled(captions.finalText.isEmpty).accessibilityLabel("复制已定稿字幕")
-                pinButton(size: 24)
-                resizeButton(expanded: false, size: 24)
-                    .disabled(model.snapshot?.state == .failed && model.operation != nil)
+                if showingInterruptedAlert {
+                    Image(systemName: "exclamationmark.octagon.fill").font(.system(size: 12)).foregroundStyle(.red)
+                    Text("录音意外中断").font(.system(size: 12, weight: .semibold)).foregroundStyle(.red)
+                    Spacer(minLength: 4)
+                    pinButton(size: 24)
+                    Button { model.dismissInterruptedAlert() } label: {
+                        Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(.secondary).frame(width: 24, height: 24)
+                    }.buttonStyle(.plain).accessibilityLabel("关闭中断提示")
+                } else {
+                    Circle().fill(.red.opacity(0.6)).frame(width: 4, height: 4)
+                    TextField("新录音", text: $model.activeTitle).font(.system(size: 12, weight: .medium))
+                        .textFieldStyle(.plain).disabled(stopping).accessibilityLabel("正在录制的标题")
+                    Spacer(minLength: 4)
+                    Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(captions.finalText, forType: .string) } label: {
+                        Image(systemName: "doc.on.doc").frame(width: 24, height: 24)
+                    }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .disabled(captions.finalText.isEmpty).accessibilityLabel("复制已定稿字幕")
+                    pinButton(size: 24)
+                    resizeButton(expanded: false, size: 24)
+                }
             }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
-            if model.snapshot?.state == .failed {
-                failure
+            if let alert = model.interruptedAlert, showingInterruptedAlert {
+                interruptedFailure(alert)
             } else {
                 transcript
                 if let captureIssue { Text(captureIssue).font(.system(size: 10)).foregroundStyle(.orange).padding(.horizontal, 16).padding(.vertical, 5) }
@@ -290,24 +305,50 @@ private struct RecordingPanelView: View {
         }
     }
 
-    private var failure: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(model.recordingFailureMessage).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(4).textSelection(.enabled)
-            if model.recoveryHasTimeline == false {
-                Text("没有已提交的录音可恢复。").font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-            if let operation = model.operation {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).accessibilityHidden(true)
-                    Text(operation)
+    private func interruptedFailure(_ alert: InterruptedSessionAlert) -> some View {
+        let pending = model.pendingRecoveries.first { $0.sessionID == alert.sessionID }
+        let recovered = model.records.contains { $0.snapshot.sessionID == alert.sessionID }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("「\(alert.title)」已停止采集，请留意当前未在录音。").font(.system(size: 12, weight: .medium))
+            Text(alert.reason).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(4).textSelection(.enabled)
+            if !alert.hasCommittedAudio {
+                Text("中断前没有已提交的录音，临时目录已自动清理。").font(.system(size: 11)).foregroundStyle(.secondary)
+            } else if recovered {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text("已录音频已自动恢复到资料库。")
                 }.font(.system(size: 11))
+            } else if let pending {
+                switch pending.status {
+                case .queued, .recovering, .waitingForRecordingToFinish:
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).scaleEffect(0.75).accessibilityHidden(true)
+                        Text("已录音频正在后台自动恢复到资料库…")
+                    }.font(.system(size: 11))
+                case .failed(let message):
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("后台自动恢复失败：\(message)").font(.system(size: 11)).foregroundStyle(.orange).lineLimit(3)
+                        HStack(spacing: 10) {
+                            Button("重试恢复") { model.retryRecovery(pending.id) }.controlSize(.small)
+                            Button("在 Finder 中显示") { model.revealRecovery(path: pending.recoveryPath) }
+                                .buttonStyle(.plain).foregroundStyle(.blue)
+                        }.font(.system(size: 11))
+                    }
+                }
             }
-            HStack {
-                if model.canRecover { Button("保存已录音频") { Task { await model.recover() } } }
-                Button("查看恢复材料") { model.revealRecovery() }
-            }.font(.system(size: 11)).disabled(stopping)
-            Button("保留材料，继续使用") { model.keepFailedMaterials() }.font(.system(size: 11)).buttonStyle(.plain).foregroundStyle(.secondary).disabled(stopping)
-        }.padding(.horizontal, 16).frame(maxHeight: .infinity)
+            Spacer(minLength: 0)
+            HStack(spacing: 10) {
+                Button("重新开始录音") { model.start() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!model.canStart)
+                Button("打开资料库") { model.onOpenLibrary?() }
+                    .controlSize(.small)
+                Spacer(minLength: 0)
+                Button("关闭") { model.dismissInterruptedAlert() }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 11))
+            }
+        }.padding(.horizontal, 16).padding(.bottom, 14).frame(maxHeight: .infinity)
     }
 
     private func pinButton(size: CGFloat) -> some View {
