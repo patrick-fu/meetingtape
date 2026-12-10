@@ -324,3 +324,128 @@ private func waitForSession(for duration: Duration, _ condition: () -> Bool) asy
     #expect(FileManager.default.fileExists(atPath: initial.recoveryPath))
     #expect(session.snapshot().outputPath == nil)
 }
+
+
+@Test func concurrentLargeRecoveryVsLiveRecordingBenchmark() async throws {
+    let heavy = ProcessInfo.processInfo.environment["MEETINGTAPE_CONCURRENCY_BENCH"] == "1"
+    let recoverySeconds = heavy ? 3600 : 10 // 60 min (~1.38 GB CAF + 0.69 GB raw) in bench mode; 10s in fast CI
+    let keepRaw = heavy
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-conc-bench-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // 1. Seed large recovery directory
+    let oldDir = root.appendingPathComponent(".meetingtape-large-old.recovery")
+    try FileManager.default.createDirectory(at: oldDir, withIntermediateDirectories: true)
+    let prepStart = ProcessInfo.processInfo.systemUptime
+    do {
+        var snap = SessionSnapshot(sessionID: "large-old", recoveryPath: oldDir.path)
+        snap.state = .failed
+        let store = try RecoveryStore(directory: oldDir, keepRaw: keepRaw, snapshot: snap)
+        // Build a 1-second reusable stereo + mic chunk (48,000 frames)
+        var stereoChunk = [Float](repeating: 0, count: 48_000 * 2)
+        var micChunk = [Float](repeating: 0, count: 48_000)
+        for i in 0..<48_000 {
+            let t = Double(i) / 48_000.0
+            stereoChunk[i * 2] = Float(0.2 * sin(2 * .pi * 440 * t))
+            stereoChunk[i * 2 + 1] = Float(0.18 * sin(2 * .pi * 660 * t))
+            micChunk[i] = Float(0.18 * sin(2 * .pi * 660 * t))
+        }
+        for sec in 0..<recoverySeconds {
+            try store.append(stereo: stereoChunk, rawMicrophone: keepRaw ? micChunk : nil, at: Int64(sec) * 48_000)
+        }
+        snap.elapsedSeconds = Double(recoverySeconds)
+        try store.checkpoint(snap)
+    }
+    let prepElapsed = ProcessInfo.processInfo.systemUptime - prepStart
+
+    // 2. Start a real live RecordingSession feeding 48kHz audio every 10ms (with real APM + RecoveryStore fsync checkpoints)
+    let system = TestStream()
+    let microphone = TestStream()
+    let capture = AudioCapture(stopWait: .milliseconds(100)) { source, _ in
+        source == .system ? system : microphone
+    }
+    let session = RecordingSession(capture: capture)
+    var timebase = mach_timebase_info_data_t()
+    mach_timebase_info(&timebase)
+    let ticksPerFrame = (1_000_000_000.0 / 48_000.0) * Double(timebase.denom) / Double(timebase.numer)
+    let originHostTime = mach_absolute_time()
+    _ = try session.start(RecordingConfiguration(outputDirectory: root.path, keepRawMicrophone: keepRaw))
+    let feeder = Task.detached(priority: .high) {
+        var nextFrame: Int64 = 0
+        while !Task.isCancelled {
+            let now = mach_absolute_time()
+            let elapsedTicks = Double(now >= originHostTime ? now - originHostTime : 0)
+            let targetFrame = Int64(elapsedTicks / ticksPerFrame)
+            while nextFrame + 480 <= targetFrame {
+                let packetHostTime = originHostTime + UInt64(Double(nextFrame) * ticksPerFrame)
+                system.append(.system, sample: 0.15, hostTime: packetHostTime, count: 480)
+                microphone.append(.microphone, sample: 0.12, hostTime: packetHostTime, count: 480)
+                nextFrame += 480
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    // 3. Concurrently launch low-QoS (.utility) recovery of the large recovery directory
+    let recoverStart = ProcessInfo.processInfo.systemUptime
+    let recoveryTask = Task.detached(priority: .utility) {
+        try RecordingRecovery.recover(directory: oldDir.path, outputDirectory: root.path)
+    }
+
+    // 4. Sample live RecordingSession commit intervals while recovery runs
+    var lastCommitted = session.snapshot().committedSeconds
+    var lastCommitUptime = ProcessInfo.processInfo.systemUptime
+    var commitGaps: [Double] = []
+    let recoveryFinished = DispatchSemaphore(value: 0)
+    let recoveryMonitor = Task.detached(priority: .utility) {
+        let result = try await recoveryTask.value
+        recoveryFinished.signal()
+        return result
+    }
+
+    let minLiveSeconds: Double = 1.0
+    let liveStart = ProcessInfo.processInfo.systemUptime
+    var finished = false
+    while !finished || (ProcessInfo.processInfo.systemUptime - liveStart) < minLiveSeconds {
+        if !finished && recoveryFinished.wait(timeout: .now()) == .success { finished = true }
+        let snap = session.snapshot()
+        #expect(snap.state != .failed, "Live session failed during concurrent recovery: \(snap.failureReason ?? "")")
+        let now = ProcessInfo.processInfo.systemUptime
+        if snap.committedSeconds > lastCommitted {
+            commitGaps.append(now - lastCommitUptime)
+            lastCommitted = snap.committedSeconds
+            lastCommitUptime = now
+        }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+
+    let recovered = try await recoveryMonitor.value
+    let recoverDuration = ProcessInfo.processInfo.systemUptime - recoverStart
+
+    // Stop live feeder & session cleanly
+    feeder.cancel()
+    _ = await feeder.result
+    let liveResult = try session.stop()
+
+    let sortedGaps = commitGaps.sorted()
+    let maxGap = sortedGaps.last ?? 0
+    let p95Gap = sortedGaps.isEmpty ? 0 : sortedGaps[min(sortedGaps.count - 1, Int(Double(sortedGaps.count) * 0.95))]
+    let avgGap = sortedGaps.isEmpty ? 0 : sortedGaps.reduce(0, +) / Double(sortedGaps.count)
+
+    print(String(
+        format: "[CONC_BENCH] recoveryAudio=%ds keepRaw=%@ prep=%.2fs recoverWall=%.2fs liveElapsed=%.2fs commits=%d avgGap=%.3fs p95Gap=%.3fs maxGap=%.3fs watchdogBudget=3.500s degraded=%d interruptions=%d",
+        recoverySeconds, keepRaw ? "true" : "false", prepElapsed, recoverDuration,
+        liveResult.elapsedSeconds, commitGaps.count, avgGap, p95Gap, maxGap,
+        liveResult.degradedIntervals.count, liveResult.interruptions.count
+    ))
+
+    let apmDegradations = liveResult.degradedIntervals.filter { $0.reason.contains("speech processing") }
+    let realInterruptions = liveResult.interruptions.filter { !$0.reason.contains("Capture is stopped") && $0.endSeconds > 0.05 }
+    print("[CONC_BENCH_DETAIL] apmDegradations=\(apmDegradations.count) totalDegraded=\(liveResult.degradedIntervals.count) nonStopInterruptions=\(realInterruptions.count)")
+    #expect(recovered.state == .completed)
+    #expect(liveResult.state == .completed)
+    #expect(apmDegradations.isEmpty)
+    #expect(realInterruptions.isEmpty)
+    #expect(maxGap < 2.0) // Well below the 3.5s preservation watchdog budget!
+}

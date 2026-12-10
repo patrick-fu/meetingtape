@@ -166,7 +166,7 @@ struct SettingsView: View {
             if preferences.draft.automatic && preferences.draft.models.contains(.doubao) {
                 Text("新录音保存完成后会上传至豆包，使用你的账户计费。").font(.system(size: 11)).foregroundStyle(.orange)
             }
-            if model.retainedRecoveryPath != nil { Button("查看上次恢复材料") { model.revealRecovery() } }
+            if let ignoredPath = model.latestIgnoredRecoveryPath { Button("查看已忽略的恢复材料") { model.revealRecovery(path: ignoredPath) } }
         }
     }
 

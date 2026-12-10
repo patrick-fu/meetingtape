@@ -23,6 +23,7 @@ final class LiveCaptionModel: ObservableObject {
     @Published private(set) var recognitionProvider: LiveRecognitionProvider
     @Published var installingLocal = false { didSet { onInstallingLocalChange?() } }
     var onInstallingLocalChange: (() -> Void)?
+    var onSessionJobsChange: (() -> Void)?
     @Published private(set) var localInstallationMessage: String?
     @Published private(set) var lagSeconds = 0.0
     @Published private(set) var segments: [LiveCaptionSegment] = []
@@ -76,6 +77,20 @@ final class LiveCaptionModel: ObservableObject {
     }
 
     var sessionID: String? { snapshot?.sessionID }
+
+    func hasActiveJob(for sessionID: String) -> Bool {
+        jobs.values.contains { $0.sessionID == sessionID }
+    }
+
+    func waitForSessionJobs(for sessionID: String) async {
+        while true {
+            let activeTasks = jobs.values.filter { $0.sessionID == sessionID }.map(\.task)
+            guard !activeTasks.isEmpty else { return }
+            for task in activeTasks {
+                await task.value
+            }
+        }
+    }
     var anyEnabled: Bool { enabled || translationEnabled }
     var latest: LiveCaptionSegment? { segments.max { $0.end == $1.end ? $0.start < $1.start : $0.end < $1.end } }
     var compactHeight: CGFloat { !anyEnabled ? 39 : enabled && translationEnabled ? (latest.map { $0.text.count + ($0.targetText?.count ?? 0) > 75 } == true ? 120 : 106) : 73 }
@@ -411,8 +426,10 @@ final class LiveCaptionModel: ObservableObject {
 
     private func finished(_ id: Int, document: LiveCaptionArchive?) {
         jobs.removeValue(forKey: id); archiveRevision += 1
-        guard id == current else { return }
-        if let document { accept(document, id: id) }
-        current = nil; connecting = false; retrying = nil
+        if id == current {
+            if let document { accept(document, id: id) }
+            current = nil; connecting = false; retrying = nil
+        }
+        onSessionJobsChange?()
     }
 }

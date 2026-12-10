@@ -1,3 +1,5 @@
+import Foundation
+
 /// Inputs that fully describe one recording session.
 public struct RecordingConfiguration: Codable, Sendable, Equatable {
     /// Directory that receives the recording file(s). Must already exist and
@@ -14,12 +16,14 @@ public struct RecordingConfiguration: Codable, Sendable, Equatable {
     }
 }
 
-public enum MeetingTapeError: Error, Sendable, Equatable, CustomStringConvertible {
+public enum MeetingTapeError: Error, LocalizedError, Sendable, Equatable, CustomStringConvertible {
     case outDirectoryDoesNotExist(String)
     case outPathNotADirectory(String)
     case outDirectoryNotWritable(String)
     case noActiveSession
     case failure(String)
+
+    public var errorDescription: String? { description }
 
     public var description: String {
         switch self {

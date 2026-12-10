@@ -15,7 +15,10 @@ struct DesktopMain {
 
 @MainActor
 final class DesktopDelegate: NSObject, NSApplicationDelegate {
-    private let model = AppModel()
+    private let model = AppModel(
+        defaults: ProcessInfo.processInfo.environment["MEETINGTAPE_DEFAULTS_SUITE"]
+            .flatMap(UserDefaults.init(suiteName:)) ?? .standard
+    )
     private var libraryWindow: NSWindow!
     private var settingsWindow: NSWindow?
     private var recordingPanel: RecordingPanel!
@@ -140,7 +143,14 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleRecording() {
-        if model.active { Task { _ = await model.stop() } } else { model.start() }
+        switch model.primaryRecordAction {
+        case .start:
+            model.start()
+        case .showPanel:
+            Task { _ = await model.stop() }
+        case .busy:
+            break
+        }
     }
     @objc private func quit() { NSApp.terminate(nil) }
 
@@ -185,7 +195,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
                 Task {
                     let stopped = await model.stop()
                     let saved = await model.flush(preserveTranslations: preserveTranslations)
-                    if !stopped || !saved { model.minutes.resumeAfterCancelledExit() }
+                    if !stopped || !saved { model.resumeAfterCancelledExit() }
                     terminationPending = false
                     sender.reply(toApplicationShouldTerminate: stopped && saved)
                 }
@@ -198,7 +208,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         Task {
             var ready = await model.flush(preserveTranslations: preserveTranslations)
             if ready, updater.installationPending { ready = await model.readyForUpdateExit() }
-            if !ready { model.minutes.resumeAfterCancelledExit(); updater.cancelTerminationWhileBusy(); terminationPending = false }
+            if !ready { model.resumeAfterCancelledExit(); updater.cancelTerminationWhileBusy(); terminationPending = false }
             sender.reply(toApplicationShouldTerminate: ready)
         }
         return .terminateLater
@@ -245,14 +255,23 @@ struct WindowSyncState: Equatable {
 
     @MainActor
     static func capture(from model: AppModel) -> WindowSyncState {
-        WindowSyncState(
-            panelExpanded: model.panelExpanded,
+        let action = model.primaryRecordAction
+        let statusTitle: String
+        if case .showPanel(let elapsed) = action {
+            statusTitle = " " + recordingTime(elapsed)
+        } else if model.active {
+            statusTitle = " " + recordingTime(model.snapshot?.elapsedSeconds ?? 0)
+        } else {
+            statusTitle = ""
+        }
+        return WindowSyncState(
+            panelExpanded: model.panelExpanded || (!model.active && model.operation == nil && model.interruptedAlert != nil),
             compactHeight: model.liveCaptions.compactHeight,
             panelPinned: model.panelPinned,
             panelVisible: model.panelVisible,
-            statusTitle: model.active ? " " + recordingTime(model.snapshot?.elapsedSeconds ?? 0) : "",
-            recordMenuTitle: model.active ? "停止录音" : "开始录音",
-            recordMenuEnabled: model.active ? model.canStop : model.canStart,
+            statusTitle: statusTitle,
+            recordMenuTitle: action.menuItemTitle,
+            recordMenuEnabled: action.menuItemEnabled,
             panelMenuEnabled: model.panelVisible
         )
     }

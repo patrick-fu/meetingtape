@@ -47,7 +47,7 @@ actor RecordingClient {
                 throw DesktopFailure(message: "录音恢复参数无效。")
             }
             let source = rest[0], destination = rest[2]
-            return try await Task.detached(priority: .userInitiated) {
+            return try await Task.detached(priority: .utility) {
                 let paths = try HostPaths(environment: environment)
                 return try HostTransport.recover(directory: source, outputDirectory: destination, paths: paths)
             }.value
