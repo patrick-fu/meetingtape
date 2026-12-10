@@ -1145,3 +1145,297 @@ func normalExitFlushRegistersAutomaticMinutesBeforePrepareForExit() async throws
     #expect(model.minutes.acceptingAutomatic == false)
     #expect(model.records.contains { $0.snapshot.sessionID == sessionID })
 }
+
+
+// MARK: - 15. Leaf Symlink in Failed Snapshot Never Cleans or Recovers Target
+
+@Test @MainActor
+func failedSnapshotWithLeafSymlinkNeverCleansOrRecoversTarget() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-desktop-symlink-\(UUID().uuidString)")
+    let outDir = root.appendingPathComponent("recordings")
+    let outsideDir = root.appendingPathComponent("outside")
+    let stateDir = root.appendingPathComponent("state")
+    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let (outsideEmpty, _) = try makeRecoveryDirectory(in: outsideDir, sessionID: "outside-empty-target", frames: 0)
+    let (outsideAudio, _) = try makeRecoveryDirectory(in: outsideDir, sessionID: "outside-audio-target", frames: 4_800)
+
+    let symEmpty = outDir.appendingPathComponent(".meetingtape-sym-empty.recovery")
+    let symAudio = outDir.appendingPathComponent(".meetingtape-sym-audio.recovery")
+    try FileManager.default.createSymbolicLink(at: symEmpty, withDestinationURL: outsideEmpty)
+    try FileManager.default.createSymbolicLink(at: symAudio, withDestinationURL: outsideAudio)
+
+    let suite = root.lastPathComponent
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(outDir.path, forKey: "outputDirectory")
+
+    // Case A: Failed snapshot points to leaf symlink of an EMPTY outside recovery directory
+    var symEmptySnap = SessionSnapshot(sessionID: "sym-empty-session", recoveryPath: symEmpty.path)
+    symEmptySnap.state = .failed
+    symEmptySnap.failureReason = "Simulated failure with symlink"
+
+    let harnessA = GatedCommandHarness(status: symEmptySnap, gateRecover: false)
+    let modelA = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captionsA"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("libraryA")),
+        defaults: defaults,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDir.path],
+        runRecordingCommand: harnessA.run
+    )
+
+    await modelA.poll()
+    await modelA.waitForRecoveriesToSettle()
+
+    // Outside empty directory must remain completely intact (NOT cleaned!)
+    #expect(FileManager.default.fileExists(atPath: outsideEmpty.appendingPathComponent("audio.caf").path))
+    #expect(FileManager.default.fileExists(atPath: outsideEmpty.appendingPathComponent("manifest.json").path))
+    #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: symEmpty.path)) != nil)
+    // Pending entry must retain the leaf symlink path (not resolved target) and fail without auto-recovery
+    let pendingEmpty = try #require(modelA.pendingRecoveries.first)
+    #expect(pendingEmpty.recoveryPath.hasSuffix("/.meetingtape-sym-empty.recovery"))
+    if case .failed = pendingEmpty.status {
+        // expected
+    } else {
+        Issue.record("Expected symlink empty recovery to stay failed, got \(pendingEmpty.status)")
+    }
+    let rememberedDirs = defaults.stringArray(forKey: "recordingDirectories") ?? []
+    #expect(!rememberedDirs.contains(where: { $0.contains("/outside") }))
+
+    // Case B: Failed snapshot points to leaf symlink of a NON-EMPTY outside recovery directory
+    var symAudioSnap = SessionSnapshot(sessionID: "sym-audio-session", recoveryPath: symAudio.path)
+    symAudioSnap.state = .failed
+    symAudioSnap.committedSeconds = 0.1
+    symAudioSnap.failureReason = "Simulated audio failure with symlink"
+
+    let harnessB = GatedCommandHarness(status: symAudioSnap, gateRecover: false)
+    let modelB = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captionsB"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("libraryB")),
+        defaults: defaults,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDir.path],
+        runRecordingCommand: harnessB.run
+    )
+
+    await modelB.poll()
+    let pendingAudio = try #require(modelB.pendingRecoveries.first)
+    #expect(pendingAudio.recoveryPath.hasSuffix("/.meetingtape-sym-audio.recovery"))
+    if case .failed = pendingAudio.status {
+        // expected
+    } else {
+        Issue.record("Expected symlink audio recovery to fail inspect, got \(pendingAudio.status)")
+    }
+    #expect(await harnessB.recoverCalls.isEmpty)
+
+    // Even an explicit manual retry must be rejected by RecoveryStore.init(recovering:)
+    modelB.retryRecovery(pendingAudio.id)
+    await modelB.waitForRecoveriesToSettle()
+
+    #expect(await harnessB.recoverCalls.count == 1)
+    #expect(modelB.records.isEmpty)
+    if case .failed = modelB.pendingRecoveries.first?.status {
+        // expected
+    } else {
+        Issue.record("Expected retry on leaf symlink to fail, got \(String(describing: modelB.pendingRecoveries.first?.status))")
+    }
+    #expect(FileManager.default.fileExists(atPath: outsideAudio.appendingPathComponent("audio.caf").path))
+    #expect(FileManager.default.fileExists(atPath: outsideAudio.appendingPathComponent("manifest.json").path))
+    let outFiles = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
+    #expect(!outFiles.contains(where: { $0.hasSuffix(".m4a") }))
+}
+
+// MARK: - 16. interruptedAlert Never Gets Stuck in .checking When Scan Enqueues or Poll Sees Completion
+
+@Test @MainActor
+func interruptedAlertAdvancesOutOfCheckingWhenScanEnqueuesOrPollSeesCompletion() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-alert-checking-\(UUID().uuidString)")
+    let outDir = root.appendingPathComponent("recordings")
+    let stateDir = root.appendingPathComponent("state")
+    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let suite = root.lastPathComponent
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(outDir.path, forKey: "outputDirectory")
+
+    // Part A: Active session fails while locked -> alert is .checking -> lock releases -> scanPendingRecoveries beats poll()
+    let scanDir = outDir.appendingPathComponent(".meetingtape-scan-beats-poll.recovery", isDirectory: true)
+    try FileManager.default.createDirectory(at: scanDir, withIntermediateDirectories: true)
+    var activeSnapA = SessionSnapshot(sessionID: "scan-beats-poll", recoveryPath: scanDir.path)
+    activeSnapA.state = .recording
+    var liveStoreA: RecoveryStore? = try RecoveryStore(directory: scanDir, keepRaw: false, snapshot: activeSnapA)
+    try liveStoreA?.append(stereo: Array(repeating: 0.15, count: 9_600), rawMicrophone: nil, at: 0)
+    activeSnapA.elapsedSeconds = 0.1
+    try liveStoreA?.checkpoint(activeSnapA)
+
+    var failedSnapA = activeSnapA
+    failedSnapA.state = .failed
+    failedSnapA.failureReason = "Host exited unexpectedly"
+
+    let harnessA = GatedCommandHarness(status: failedSnapA, gateRecover: true)
+    let modelA = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captionsA"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("libraryA")),
+        defaults: defaults,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDir.path],
+        runRecordingCommand: harnessA.run
+    )
+    modelA.snapshot = activeSnapA
+    modelA.activeTitle = "扫描抢先会议"
+
+    await modelA.poll()
+    #expect(modelA.interruptedAlert?.disposition == .checking)
+    #expect(modelA.pendingRecoveries.isEmpty)
+
+    // Release writer.lock and let scanPendingRecoveries() enqueue BEFORE poll() runs again
+    liveStoreA = nil
+    await modelA.scanPendingRecoveries()
+
+    #expect(modelA.pendingRecoveries.count == 1)
+    let alertWhileRecovering = try #require(modelA.interruptedAlert)
+    #expect(alertWhileRecovering.disposition == .hasCommittedAudio)
+    #expect(alertWhileRecovering.hasCommittedAudio == true)
+    let midBanner = alertWhileRecovering.bannerDetail(pending: modelA.pendingRecoveries.first, recovered: false)
+    #expect(!midBanner.contains("正在检查"))
+    #expect(midBanner.contains("后台自动恢复"))
+
+    await harnessA.releaseRecover()
+    await modelA.waitForRecoveriesToSettle()
+
+    #expect(modelA.records.contains { $0.snapshot.sessionID == "scan-beats-poll" })
+    let alertAfterRecover = try #require(modelA.interruptedAlert)
+    #expect(alertAfterRecover.disposition == .hasCommittedAudio)
+    let doneBanner = alertAfterRecover.bannerDetail(pending: nil, recovered: true)
+    #expect(doneBanner.contains("已自动恢复到资料库"))
+
+    // Part B: Active session fails while locked -> alert is .checking -> external CLI recovers -> poll() sees .completed
+    let extDir = outDir.appendingPathComponent(".meetingtape-ext-complete.recovery", isDirectory: true)
+    try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+    var activeSnapB = SessionSnapshot(sessionID: "ext-complete", recoveryPath: extDir.path)
+    activeSnapB.state = .recording
+    var liveStoreB: RecoveryStore? = try RecoveryStore(directory: extDir, keepRaw: false, snapshot: activeSnapB)
+    try liveStoreB?.append(stereo: Array(repeating: 0.15, count: 9_600), rawMicrophone: nil, at: 0)
+    activeSnapB.elapsedSeconds = 0.1
+    try liveStoreB?.checkpoint(activeSnapB)
+
+    var failedSnapB = activeSnapB
+    failedSnapB.state = .failed
+    failedSnapB.failureReason = "Host restarted"
+
+    let harnessB = GatedCommandHarness(status: failedSnapB, gateRecover: false)
+    let modelB = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captionsB"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("libraryB")),
+        defaults: defaults,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDir.path],
+        runRecordingCommand: harnessB.run
+    )
+    modelB.snapshot = activeSnapB
+    modelB.activeTitle = "外部恢复会议"
+
+    await modelB.poll()
+    #expect(modelB.interruptedAlert?.disposition == .checking)
+
+    // External CLI finishes recovery and updates status to .completed
+    liveStoreB = nil
+    let completedSnap = try RecordingRecovery.recover(directory: extDir.path, outputDirectory: outDir.path)
+    await harnessB.setStatus(completedSnap)
+
+    await modelB.poll()
+    #expect(modelB.records.contains { $0.snapshot.sessionID == "ext-complete" })
+    #expect(modelB.interruptedAlert?.disposition == .hasCommittedAudio)
+    #expect(modelB.interruptedAlert?.bannerDetail(pending: nil, recovered: true).contains("已自动恢复到资料库") == true)
+}
+
+// MARK: - 17. acceptRecovered Still Triggers Minutes & Transcription When refreshLibrary Prepopulates Record
+
+@Test @MainActor
+func acceptRecoveredTriggersMinutesAndTranscriptionEvenWhenRefreshLibraryPrepopulatesRecord() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-refresh-race-\(UUID().uuidString)")
+    let outDir = root.appendingPathComponent("recordings")
+    let stateDir = root.appendingPathComponent("state")
+    let transcriptionDir = root.appendingPathComponent("transcription")
+    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try FileManager.default.createDirectory(at: transcriptionDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let sessionID = UUID().uuidString.lowercased()
+    let (_, failedSnap) = try makeRecoveryDirectory(in: outDir, sessionID: sessionID, frames: 4_800)
+
+    let suite = root.lastPathComponent
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(outDir.path, forKey: "outputDirectory")
+
+    let postEncodeGate = AsyncTestGate()
+    let harness = GatedCommandHarness(status: failedSnap, gateRecover: false)
+    await harness.setRecoverHandler { arguments in
+        let rest = Array(arguments.dropFirst()).filter { $0 != "--json" }
+        // Run real recovery so .m4a + .json are published on disk BEFORE returning to AppModel
+        let recovered = try RecordingRecovery.recover(directory: rest[0], outputDirectory: rest[2])
+        await postEncodeGate.wait()
+        return recovered
+    }
+
+    let transcription = TranscriptionModel(storeRoot: transcriptionDir, pollInterval: .seconds(60)) { false }
+    let model = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captions"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("library")),
+        defaults: defaults,
+        transcription: transcription,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDir.path],
+        runRecordingCommand: harness.run
+    )
+    defer { model.stopMonitoring() }
+
+    transcription.launch()
+    let clock = ContinuousClock()
+    let readyDeadline = clock.now + .seconds(2)
+    while !transcription.stateLoaded && clock.now < readyDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+
+    var minutesEvents: [String] = []
+    model.minutes.onRecordingCompleted = { id, _ in
+        minutesEvents.append(id)
+    }
+
+    // Start recovery via poll(); wait until .m4a + .json are on disk and recover is paused right before returning
+    await model.poll()
+    await postEncodeGate.waitUntilEntered()
+
+    // Concurrent refreshLibrary() discovers and prepopulates the recovered outputPath into model.records FIRST!
+    await model.refreshLibrary()
+    #expect(model.records.contains { $0.snapshot.sessionID == sessionID })
+    #expect(minutesEvents.isEmpty)
+
+    let refreshesBefore = await transcription.worker.refreshCount
+
+    // Now let recover return to acceptRecovered()
+    await postEncodeGate.release()
+    await model.waitForRecoveriesToSettle()
+
+    // minutes.recordingCompleted MUST fire exactly once even though records already contained outputPath
+    #expect(minutesEvents == [sessionID])
+    #expect(model.records.filter { $0.snapshot.sessionID == sessionID }.count == 1)
+
+    // transcription.notifyExternalChange() MUST trigger a debounced refresh
+    let refreshDeadline = clock.now + .seconds(2)
+    while (await transcription.worker.refreshCount) <= refreshesBefore && clock.now < refreshDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(await transcription.worker.refreshCount > refreshesBefore)
+
+    // Subsequent poll seeing the same session completed must NOT duplicate minutes.recordingCompleted
+    if let completedRecord = model.records.first(where: { $0.snapshot.sessionID == sessionID }) {
+        await harness.setStatus(completedRecord.snapshot)
+        await model.poll()
+    }
+    #expect(minutesEvents == [sessionID])
+}

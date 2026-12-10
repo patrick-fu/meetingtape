@@ -410,3 +410,118 @@ import Testing
     try HostTransport.clearFailedCache(sessionID: "ro-empty-session", paths: paths)
     #expect(!FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("last-session.json").path))
 }
+
+
+@Test func recoverAndInspectRejectLeafSymlinkRecoveryDirectory() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-recover-symlink-\(UUID().uuidString)")
+    let outDir = root.appendingPathComponent("recordings")
+    let outsideDir = root.appendingPathComponent("outside")
+    let stateDir = root.appendingPathComponent("state")
+    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let targetAudio = outsideDir.appendingPathComponent(".meetingtape-outside-recover.recovery")
+    try FileManager.default.createDirectory(at: targetAudio, withIntermediateDirectories: true)
+    do {
+        var snap = SessionSnapshot(sessionID: "outside-recover", recoveryPath: targetAudio.path)
+        let store = try RecoveryStore(directory: targetAudio, keepRaw: false, snapshot: snap)
+        try store.append(stereo: Array(repeating: 0.25, count: 9_600), rawMicrophone: nil, at: 0)
+        snap.elapsedSeconds = 0.1
+        try store.checkpoint(snap)
+    }
+
+    let symAudio = outDir.appendingPathComponent(".meetingtape-sym-recover.recovery")
+    try FileManager.default.createSymbolicLink(at: symAudio, withDestinationURL: targetAudio)
+
+    #expect(throws: Error.self) {
+        _ = try RecordingRecovery.inspect(directory: symAudio.path)
+    }
+    #expect(throws: Error.self) {
+        _ = try RecordingRecovery.recover(directory: symAudio.path, outputDirectory: outDir.path)
+    }
+    let paths = try HostPaths(environment: ["MEETINGTAPE_STATE_DIR": stateDir.path])
+    #expect(throws: Error.self) {
+        _ = try HostTransport.recover(directory: symAudio.path, outputDirectory: outDir.path, paths: paths)
+    }
+
+    // Target recovery materials must remain completely untouched, and no .m4a output was produced
+    #expect(FileManager.default.fileExists(atPath: targetAudio.appendingPathComponent("audio.caf").path))
+    #expect(FileManager.default.fileExists(atPath: targetAudio.appendingPathComponent("manifest.json").path))
+    #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: symAudio.path)) != nil)
+    let outEntries = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
+    #expect(!outEntries.contains(where: { $0.hasSuffix(".m4a") }))
+}
+
+@Test func removeEmptyIfUnusedOnlyRollsBackBeforeDeletingAndNeverRestoresHalfDeletedDir() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-partial-cleanup-\(UUID().uuidString)")
+    let parent = root.appendingPathComponent("recordings")
+    try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+
+    var immutablePaths: [String] = []
+    var restrictedDirs: [String] = []
+    defer {
+        for p in immutablePaths {
+            _ = chflags(p, 0)
+        }
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path) {
+            for entry in entries {
+                let candidate = parent.appendingPathComponent(entry).appendingPathComponent("manifest.json").path
+                _ = chflags(candidate, 0)
+            }
+        }
+        for d in restrictedDirs {
+            _ = chmod(d, 0o700)
+        }
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    // Part 1: First unlink fails before any file is deleted (!deletedAny) -> rolls back original name cleanly
+    let roEmpty = parent.appendingPathComponent(".meetingtape-ro-inner.recovery")
+    try FileManager.default.createDirectory(at: roEmpty, withIntermediateDirectories: true)
+    do {
+        let snap = SessionSnapshot(sessionID: "ro-inner", recoveryPath: roEmpty.path)
+        _ = try RecoveryStore(directory: roEmpty, keepRaw: false, snapshot: snap)
+    }
+    #expect(chmod(roEmpty.path, 0o500) == 0)
+    restrictedDirs.append(roEmpty.path)
+
+    #expect(try RecordingRecovery.removeEmptyIfUnused(directory: roEmpty.path) == nil)
+    #expect(FileManager.default.fileExists(atPath: roEmpty.appendingPathComponent("audio.caf").path))
+    #expect(FileManager.default.fileExists(atPath: roEmpty.appendingPathComponent("manifest.json").path))
+    #expect(FileManager.default.fileExists(atPath: roEmpty.appendingPathComponent("writer.lock").path))
+    let entriesAfterRollback = try FileManager.default.contentsOfDirectory(atPath: parent.path)
+    #expect(!entriesAfterRollback.contains(where: { $0.hasPrefix(".meetingtape-cleanup-") }))
+
+    #expect(chmod(roEmpty.path, 0o700) == 0)
+    try FileManager.default.removeItem(at: roEmpty)
+
+    // Part 2: audio.caf unlinks (deletedAny == true), then manifest.json fails (UF_IMMUTABLE)
+    // -> MUST throw and MUST NOT rename the half-deleted quarantine dir back to original .recovery name!
+    let partialDir = parent.appendingPathComponent(".meetingtape-half-delete.recovery")
+    try FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+    do {
+        let snap = SessionSnapshot(sessionID: "half-delete", recoveryPath: partialDir.path)
+        _ = try RecoveryStore(directory: partialDir, keepRaw: false, snapshot: snap)
+    }
+    let manifestPath = partialDir.appendingPathComponent("manifest.json").path
+    #expect(chflags(manifestPath, UInt32(UF_IMMUTABLE)) == 0)
+    immutablePaths.append(manifestPath)
+
+    #expect(throws: Error.self) {
+        _ = try RecordingRecovery.removeEmptyIfUnused(directory: partialDir.path)
+    }
+
+    // Original .recovery path must NOT be restored as a half-deleted directory
+    #expect(!FileManager.default.fileExists(atPath: partialDir.path))
+    let parentEntries = try FileManager.default.contentsOfDirectory(atPath: parent.path)
+    let quarantine = try #require(parentEntries.first(where: { $0.hasPrefix(".meetingtape-cleanup-") && $0.hasSuffix(".tmp") }))
+    let quarantineURL = parent.appendingPathComponent(quarantine)
+    let quarantinedManifest = quarantineURL.appendingPathComponent("manifest.json").path
+    immutablePaths.append(quarantinedManifest)
+    #expect(!FileManager.default.fileExists(atPath: quarantineURL.appendingPathComponent("audio.caf").path))
+    #expect(FileManager.default.fileExists(atPath: quarantinedManifest))
+    // discover() must not surface the quarantined half-deleted directory
+    #expect(RecordingRecovery.discover(in: [parent.path]).isEmpty)
+}

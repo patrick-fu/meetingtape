@@ -119,8 +119,10 @@ final class RecoveryStore {
     }
 
     private init(recovering directory: URL) throws {
-        let directory = directory.standardizedFileURL.resolvingSymlinksInPath()
-        let directoryFD = try Self.openDirectory(directory)
+        let anchored = try Self.openAnchoredDirectory(directory)
+        close(anchored.parentFD)
+        let directory = anchored.url
+        let directoryFD = anchored.directoryFD
         var lockFD: Int32 = -1
         var audioFD: Int32 = -1
         var rawFD: Int32?
@@ -361,8 +363,8 @@ final class RecoveryStore {
                 let err = errno
                 if err == ENOENT { continue }
                 let reason = String(cString: strerror(err))
-                _ = renameat(anchored.parentFD, quarantineName, anchored.parentFD, anchored.leaf)
                 if !deletedAny {
+                    _ = renameat(anchored.parentFD, quarantineName, anchored.parentFD, anchored.leaf)
                     return nil
                 }
                 throw error("Cannot remove empty recovery file \(name): \(reason)", directory: anchored.url)
@@ -374,7 +376,6 @@ final class RecoveryStore {
             let err = errno
             if err != ENOENT {
                 let reason = String(cString: strerror(err))
-                _ = renameat(anchored.parentFD, quarantineName, anchored.parentFD, anchored.leaf)
                 throw error("Cannot remove empty recovery directory: \(reason)", directory: anchored.url)
             }
         }
@@ -690,7 +691,7 @@ final class RecoveryStore {
         guard !leaf.isEmpty, leaf != "/", leaf != ".", leaf != ".." else {
             throw error("Invalid recovery directory path", directory: clean)
         }
-        let parentURL = clean.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        let parentURL = clean.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
         let parentFD = open(parentURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parentFD >= 0 else {
             throw error("Cannot open parent directory: \(systemReason())", directory: clean)

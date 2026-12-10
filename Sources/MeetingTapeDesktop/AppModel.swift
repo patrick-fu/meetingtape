@@ -217,6 +217,7 @@ final class AppModel: ObservableObject {
     private var revision = 0
     private var libraryLoaded = false
     private var onboardingReviewed = false
+    private var notifiedCompletedSessionIDs: Set<String> = []
     private(set) var pollCount = 0
 
     init(liveCaptions: LiveCaptionModel = LiveCaptionModel(), files: LibraryFiles = LibraryFiles(),
@@ -479,6 +480,10 @@ final class AppModel: ObservableObject {
             for value in snapshots where !records.contains(where: { $0.id == value.outputPath }) {
                 records.append(RecordingItem(snapshot: value, title: defaultTitle(for: value)))
             }
+            if let alert = interruptedAlert, alert.disposition == .checking,
+               records.contains(where: { $0.snapshot.sessionID == alert.sessionID }) {
+                resolveCheckingInterruptedAlert(for: alert.sessionID)
+            }
             if selectedID == nil, let first = records.sorted(by: { $0.date > $1.date }).first { select(first.id) }
             persist()
         } catch { errorMessage = "无法读取录音文件夹：\(error.localizedDescription)" }
@@ -554,6 +559,14 @@ final class AppModel: ObservableObject {
                 }
             }
 
+            if let alert = interruptedAlert, alert.disposition == .checking {
+                if records.contains(where: { $0.snapshot.sessionID == alert.sessionID }) {
+                    resolveCheckingInterruptedAlert(for: alert.sessionID)
+                } else if let pending = pendingRecoveries.first(where: { $0.sessionID == alert.sessionID }) {
+                    resolveCheckingInterruptedAlert(for: alert.sessionID, recoveryPath: pending.recoveryPath)
+                }
+            }
+
             scheduleNextRecovery()
             updateMonitoringMode()
             onChange?()
@@ -580,9 +593,13 @@ final class AppModel: ObservableObject {
         guard !path.isEmpty else { return false }
         let activePath = snapshot.map { Self.standardizedPath($0.recoveryPath) }
         if path == activePath || (!sessionID.isEmpty && snapshot?.sessionID == sessionID) { return false }
-        if !sessionID.isEmpty && records.contains(where: { $0.snapshot.sessionID == sessionID }) { return false }
+        if !sessionID.isEmpty && records.contains(where: { $0.snapshot.sessionID == sessionID }) {
+            resolveCheckingInterruptedAlert(for: sessionID, recoveryPath: path)
+            return false
+        }
         if !allowIgnored && isRecoveryIgnored(path: path, sessionID: sessionID) { return false }
         if pendingRecoveries.contains(where: { $0.recoveryPath == path || (!sessionID.isEmpty && $0.sessionID == sessionID) }) {
+            resolveCheckingInterruptedAlert(for: sessionID, recoveryPath: path)
             return false
         }
         let resolvedStatus: PendingRecoveryStatus = (status == .queued && shouldYieldRecovery) ? .waitingForRecordingToFinish : status
@@ -598,7 +615,31 @@ final class AppModel: ObservableObject {
         )
         pendingRecoveries.append(item)
         pendingRecoveries.sort { $0.date > $1.date }
+        resolveCheckingInterruptedAlert(for: sessionID, recoveryPath: path)
         return true
+    }
+
+    private func resolveCheckingInterruptedAlert(
+        for sessionID: String,
+        recoveryPath: String? = nil,
+        disposition: InterruptedRecoveryDisposition = .hasCommittedAudio,
+        hasCommittedAudio: Bool = true,
+        cleanupNote: String? = nil
+    ) {
+        guard !sessionID.isEmpty,
+              let alert = interruptedAlert,
+              alert.sessionID == sessionID,
+              alert.disposition == .checking else { return }
+        let resolvedPath = recoveryPath.map(Self.standardizedPath).flatMap { $0.isEmpty ? nil : $0 } ?? alert.recoveryPath
+        interruptedAlert = InterruptedSessionAlert(
+            sessionID: alert.sessionID,
+            title: alert.title,
+            reason: alert.reason,
+            hasCommittedAudio: hasCommittedAudio,
+            recoveryPath: resolvedPath,
+            disposition: disposition,
+            cleanupNote: cleanupNote ?? alert.cleanupNote
+        )
     }
 
     private func updateInterruptedAlertIfCurrent(
@@ -659,10 +700,29 @@ final class AppModel: ObservableObject {
                         if let cacheError = result.cacheClearError {
                             errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
                         }
+                        resolveCheckingInterruptedAlert(
+                            for: snap.sessionID,
+                            recoveryPath: path,
+                            disposition: .emptyCleaned,
+                            hasCommittedAudio: false,
+                            cleanupNote: result.cacheClearError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
+                        )
                     case .success:
-                        break
+                        resolveCheckingInterruptedAlert(
+                            for: snap.sessionID,
+                            recoveryPath: path,
+                            disposition: .emptyRetained,
+                            hasCommittedAudio: false
+                        )
                     case .failure(let error):
                         errorMessage = "无法清理空恢复目录：\(error.localizedDescription)"
+                        resolveCheckingInterruptedAlert(
+                            for: snap.sessionID,
+                            recoveryPath: path,
+                            disposition: .emptyRetained,
+                            hasCommittedAudio: false,
+                            cleanupNote: error.localizedDescription
+                        )
                     }
                     continue
                 }
@@ -707,8 +767,14 @@ final class AppModel: ObservableObject {
         if !wasActive {
             guard !path.isEmpty else { return }
             if isRecoveryIgnored(path: path, sessionID: raw.sessionID) { return }
-            if records.contains(where: { $0.snapshot.sessionID == raw.sessionID }) { return }
-            if pendingRecoveries.contains(where: { $0.recoveryPath == path || $0.sessionID == raw.sessionID }) { return }
+            if records.contains(where: { $0.snapshot.sessionID == raw.sessionID }) {
+                resolveCheckingInterruptedAlert(for: raw.sessionID, recoveryPath: path)
+                return
+            }
+            if pendingRecoveries.contains(where: { $0.recoveryPath == path || $0.sessionID == raw.sessionID }) {
+                resolveCheckingInterruptedAlert(for: raw.sessionID, recoveryPath: path)
+                return
+            }
         }
 
         if !path.isEmpty {
@@ -775,15 +841,16 @@ final class AppModel: ObservableObject {
             } else if errorMessage?.hasPrefix("无法清除上次失败会话缓存：") == true {
                 errorMessage = nil
             }
+            let alreadyRecovered = records.contains(where: { $0.snapshot.sessionID == raw.sessionID })
             updateInterruptedAlertIfCurrent(
                 sessionID: raw.sessionID,
                 expectedRevision: alertRevision,
                 title: title,
                 reason: reason,
-                hasCommittedAudio: false,
+                hasCommittedAudio: alreadyRecovered,
                 recoveryPath: path,
-                disposition: .emptyCleaned,
-                cleanupNote: cacheError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
+                disposition: alreadyRecovered ? .hasCommittedAudio : .emptyCleaned,
+                cleanupNote: alreadyRecovered ? nil : cacheError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
             )
         case .success(let inspection?):
             if !wasActive && isRecoveryIgnored(path: inspection.directory, sessionID: inspection.snapshot.sessionID) {
@@ -1060,10 +1127,9 @@ final class AppModel: ObservableObject {
             let title = snapshot?.sessionID == value.sessionID ? activeTitle : defaultTitle(for: value)
             records.append(RecordingItem(snapshot: value, title: title))
             persist()
-            let completedAt = ISO8601DateFormatter().date(from: value.startedAt).map { $0.addingTimeInterval(value.elapsedSeconds) } ?? .distantPast
-            minutes.recordingCompleted(sessionID: value.sessionID, at: completedAt)
-            transcription.notifyExternalChange()
+            notifyRecordingCompletedIfNeeded(value)
         }
+        resolveCheckingInterruptedAlert(for: value.sessionID, recoveryPath: value.recoveryPath)
         rememberDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
         filter = "all"; query = ""; select(path)
     }
@@ -1075,11 +1141,17 @@ final class AppModel: ObservableObject {
         if !records.contains(where: { $0.id == path }) {
             records.append(RecordingItem(snapshot: value, title: title))
             persist()
-            let completedAt = ISO8601DateFormatter().date(from: value.startedAt).map { $0.addingTimeInterval(value.elapsedSeconds) } ?? .distantPast
-            minutes.recordingCompleted(sessionID: value.sessionID, at: completedAt)
-            transcription.notifyExternalChange()
         }
+        resolveCheckingInterruptedAlert(for: value.sessionID, recoveryPath: value.recoveryPath)
+        notifyRecordingCompletedIfNeeded(value)
         rememberDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
+    }
+
+    private func notifyRecordingCompletedIfNeeded(_ value: SessionSnapshot) {
+        guard notifiedCompletedSessionIDs.insert(value.sessionID).inserted else { return }
+        let completedAt = ISO8601DateFormatter().date(from: value.startedAt).map { $0.addingTimeInterval(value.elapsedSeconds) } ?? .distantPast
+        minutes.recordingCompleted(sessionID: value.sessionID, at: completedAt)
+        transcription.notifyExternalChange()
     }
 
     private func validateCompletedOutput(_ value: SessionSnapshot) throws -> String {
@@ -1198,7 +1270,13 @@ final class AppModel: ObservableObject {
 
     private static func standardizedPath(_ path: String) -> String {
         guard !path.isEmpty else { return "" }
-        return URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        let clean = URL(fileURLWithPath: path).standardizedFileURL
+        let leaf = clean.lastPathComponent
+        guard !leaf.isEmpty, leaf != "/", leaf != ".", leaf != ".." else {
+            return clean.path
+        }
+        let parent = clean.deletingLastPathComponent()
+        return parent.resolvingSymlinksInPath().standardizedFileURL.appendingPathComponent(leaf).path
     }
 
     func select(_ id: String) {
