@@ -1,5 +1,14 @@
 # Change Log
 
+## v0.4.5 — 2026-12-10
+
+- Decouple interrupted recording recovery from starting new recordings: historical or background recovery now runs automatically at low QoS in the background with sidebar progress and retry/dismiss cards, while zero-frame empty recovery directories are cleaned safely without blocking.\
+  将异常中断录音的恢复流程与开始新录音彻底解耦：历史或遗留的未完成录音改为在后台低优先级自动恢复并在侧边栏展示进度、重试与忽略卡片，零帧空恢复目录则安全自动清理，不再阻塞发起新录音。
+- Surface non-blocking interruption alerts in both the recording panel and library when an active recording fails mid-session, reconciling recovery state across external CLI completions or session switches while immediately unlocking Start Recording.\
+  当前录音意外中断时，在录音面板与资料库同步给出醒目的非阻塞提醒，并在外部恢复完成或切换会话时自动收敛状态，同时立即解锁“开始录音”。
+- Harden recovery discovery, lock inspection, and empty-directory cleanup with anchored `O_NOFOLLOW` directory handles and non-blocking FIFO checks, unify the primary record action across the window, menu bar, and onboarding, and guard app updates and exit flush against in-flight background recovery.\
+  通过锚定目录与 `O_NOFOLLOW`、非阻塞锁检查加固恢复目录扫描与空目录清理的安全性，统一主窗口、菜单栏与引导页的主录音按钮状态，并在应用更新安装与退出落盘前等待后台恢复完成。
+
 ## v0.4.4 — 2026-12-09
 
 - Eliminate live-caption storage write amplification during long recordings using an in-memory session cache, an append-only observation sidecar, throttled flushes, and multi-instance file-locked monotonic merging.\
