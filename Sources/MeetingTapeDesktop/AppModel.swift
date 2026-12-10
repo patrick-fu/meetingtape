@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Darwin
 import Combine
 import MeetingTapeCore
 import MeetingTapeTranscription
@@ -69,6 +70,7 @@ enum InterruptedRecoveryDisposition: Equatable, Sendable {
     case hasCommittedAudio
     case emptyCleaned
     case emptyRetained
+    case materialsMissing
 }
 
 struct InterruptedSessionAlert: Equatable, Sendable {
@@ -108,6 +110,8 @@ struct InterruptedSessionAlert: Equatable, Sendable {
             return "正在检查中断前的录音材料…"
         case .hasCommittedAudio:
             return "恢复材料仍保留在本地。"
+        case .materialsMissing:
+            return "未找到该会话的本地恢复目录，可能已在外部恢复、移走或删除。"
         }
     }
 
@@ -133,6 +137,11 @@ struct InterruptedSessionAlert: Equatable, Sendable {
                 return "恢复材料仍保留在本地。\(reason)"
             }
             return "已录音频正在后台自动恢复，可立即重新开始录音。\(reason)"
+        case .materialsMissing:
+            if let cleanupNote {
+                return "未找到本地恢复材料（可能已在外部处理或删除）。\(cleanupNote) \(reason)"
+            }
+            return "未找到本地恢复材料（可能已在外部处理或删除）。\(reason)"
         }
     }
 }
@@ -234,7 +243,13 @@ final class AppModel: ObservableObject {
          },
          inspectRecovery: @escaping @Sendable (String, SessionSnapshot) async -> Result<RecoveryInspection?, Error> = { path, raw in
              await Task.detached(priority: .utility) {
-                 guard FileManager.default.fileExists(atPath: path) else { return .success(nil) }
+                 var entryStat = Darwin.stat()
+                 if Darwin.lstat(path, &entryStat) != 0 {
+                     let err = errno
+                     if err == ENOENT || err == ENOTDIR {
+                         return .success(nil)
+                     }
+                 }
                  if RecordingRecovery.isLocked(directory: path) {
                      return .success(RecoveryInspection(directory: path, snapshot: raw, audioFrames: 0, timelineFrames: 0, locked: true))
                  }
@@ -473,7 +488,7 @@ final class AppModel: ObservableObject {
         scheduleNextRecovery()
     }
 
-    func refreshLibrary() async {
+    func refreshLibrary(autoSelectIfEmpty: Bool = true) async {
         let directories = allRecordingDirectories()
         do {
             let snapshots = try await files.discover(in: directories)
@@ -484,7 +499,7 @@ final class AppModel: ObservableObject {
                records.contains(where: { $0.snapshot.sessionID == alert.sessionID }) {
                 resolveCheckingInterruptedAlert(for: alert.sessionID)
             }
-            if selectedID == nil, let first = records.sorted(by: { $0.date > $1.date }).first { select(first.id) }
+            if autoSelectIfEmpty, selectedID == nil, let first = records.sorted(by: { $0.date > $1.date }).first { select(first.id) }
             persist()
         } catch { errorMessage = "无法读取录音文件夹：\(error.localizedDescription)" }
     }
@@ -500,6 +515,7 @@ final class AppModel: ObservableObject {
             guard requestedRevision == revision, operation == nil else { return }
             recordingStatusLoaded = true
             let previous = snapshot
+            let previousCheckingAlert = (interruptedAlert?.disposition == .checking) ? interruptedAlert : nil
             let nextActive = (raw.map { Self.isLiveState($0.state) } ?? false) ? raw : nil
 
             if let previous, previous.sessionID != nextActive?.sessionID {
@@ -548,6 +564,16 @@ final class AppModel: ObservableObject {
                 liveLevels.removeFirst(); liveLevels.append(meterHeight(level))
             } else if previous == nil, raw == nil {
                 liveCaptions.observe(nil)
+            }
+
+            if let checkingAlert = previousCheckingAlert,
+               raw?.sessionID != checkingAlert.sessionID {
+                await reconcileCheckingInterruptedAlert(
+                    checkingAlert,
+                    expectedRevision: requestedRevision,
+                    allowAlertMutation: snapshot == nil
+                )
+                guard requestedRevision == revision, operation == nil else { return }
             }
 
             if libraryLoaded && !onboardingReviewed {
@@ -827,6 +853,10 @@ final class AppModel: ObservableObject {
 
         switch inspectionResult {
         case .success(nil):
+            if !records.contains(where: { $0.snapshot.sessionID == raw.sessionID }) {
+                await refreshLibrary(autoSelectIfEmpty: false)
+                guard revision == alertRevision, operation == nil else { return }
+            }
             let cacheError: String? = await Task.detached(priority: .utility) {
                 do {
                     let paths = try HostPaths(environment: env)
@@ -836,74 +866,51 @@ final class AppModel: ObservableObject {
                     return error.localizedDescription
                 }
             }.value
+            guard revision == alertRevision, operation == nil else { return }
             if let cacheError {
                 errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
             } else if errorMessage?.hasPrefix("无法清除上次失败会话缓存：") == true {
                 errorMessage = nil
             }
-            let alreadyRecovered = records.contains(where: { $0.snapshot.sessionID == raw.sessionID })
-            updateInterruptedAlertIfCurrent(
-                sessionID: raw.sessionID,
-                expectedRevision: alertRevision,
-                title: title,
-                reason: reason,
-                hasCommittedAudio: alreadyRecovered,
-                recoveryPath: path,
-                disposition: alreadyRecovered ? .hasCommittedAudio : .emptyCleaned,
-                cleanupNote: alreadyRecovered ? nil : cacheError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
-            )
+            if let record = records.first(where: { $0.snapshot.sessionID == raw.sessionID }) {
+                notifyRecordingCompletedIfNeeded(record.snapshot)
+                clearSessionTitle(for: raw.sessionID)
+                updateInterruptedAlertIfCurrent(
+                    sessionID: raw.sessionID,
+                    expectedRevision: alertRevision,
+                    title: title,
+                    reason: reason,
+                    hasCommittedAudio: true,
+                    recoveryPath: path,
+                    disposition: .hasCommittedAudio
+                )
+            } else {
+                clearSessionTitle(for: raw.sessionID)
+                updateInterruptedAlertIfCurrent(
+                    sessionID: raw.sessionID,
+                    expectedRevision: alertRevision,
+                    title: title,
+                    reason: reason,
+                    hasCommittedAudio: false,
+                    recoveryPath: path,
+                    disposition: raw.committedSeconds > 0 ? .materialsMissing : .emptyCleaned,
+                    cleanupNote: cacheError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
+                )
+            }
         case .success(let inspection?):
             if !wasActive && isRecoveryIgnored(path: inspection.directory, sessionID: inspection.snapshot.sessionID) {
                 return
             }
             if inspection.locked { return }
             if inspection.isEmpty {
-                if liveCaptions.hasActiveJob(for: raw.sessionID) { return }
-                let cleanupResult: Result<HostTransport.EmptyRecoveryCleanupResult, Error> = await Task.detached(priority: .utility) {
-                    Result {
-                        let paths = try HostPaths(environment: env)
-                        return try HostTransport.removeEmptyRecoveryDetailed(directory: path, paths: paths)
-                    }
-                }.value
-                switch cleanupResult {
-                case .success(let result) where result.removedDirectory:
-                    clearSessionTitle(for: raw.sessionID)
-                    if let cacheError = result.cacheClearError {
-                        errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
-                    }
-                    updateInterruptedAlertIfCurrent(
-                        sessionID: raw.sessionID,
-                        expectedRevision: alertRevision,
-                        title: title,
-                        reason: reason,
-                        hasCommittedAudio: false,
-                        recoveryPath: path,
-                        disposition: .emptyCleaned,
-                        cleanupNote: result.cacheClearError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
-                    )
-                case .success:
-                    updateInterruptedAlertIfCurrent(
-                        sessionID: raw.sessionID,
-                        expectedRevision: alertRevision,
-                        title: title,
-                        reason: reason,
-                        hasCommittedAudio: false,
-                        recoveryPath: path,
-                        disposition: .emptyRetained
-                    )
-                case .failure(let error):
-                    errorMessage = "无法清理空恢复目录：\(error.localizedDescription)"
-                    updateInterruptedAlertIfCurrent(
-                        sessionID: raw.sessionID,
-                        expectedRevision: alertRevision,
-                        title: title,
-                        reason: reason,
-                        hasCommittedAudio: false,
-                        recoveryPath: path,
-                        disposition: .emptyRetained,
-                        cleanupNote: error.localizedDescription
-                    )
-                }
+                await cleanupEmptyRecovery(
+                    sessionID: raw.sessionID,
+                    path: path,
+                    title: title,
+                    reason: reason,
+                    expectedRevision: alertRevision,
+                    allowAlertMutation: true
+                )
                 return
             }
             _ = enqueuePendingRecovery(
@@ -946,6 +953,275 @@ final class AppModel: ObservableObject {
                 recoveryPath: path,
                 disposition: .hasCommittedAudio
             )
+        }
+    }
+
+    private func cleanupEmptyRecovery(
+        sessionID: String,
+        path: String,
+        title: String,
+        reason: String,
+        expectedRevision: Int,
+        allowAlertMutation: Bool
+    ) async {
+        if liveCaptions.hasActiveJob(for: sessionID) { return }
+        let env = hostWatchEnvironment
+        let cleanupResult: Result<HostTransport.EmptyRecoveryCleanupResult, Error> = await Task.detached(priority: .utility) {
+            Result {
+                let paths = try HostPaths(environment: env)
+                return try HostTransport.removeEmptyRecoveryDetailed(directory: path, paths: paths)
+            }
+        }.value
+        switch cleanupResult {
+        case .success(let result) where result.removedDirectory:
+            clearSessionTitle(for: sessionID)
+            if let cacheError = result.cacheClearError, revision == expectedRevision, operation == nil {
+                errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
+            }
+            if allowAlertMutation {
+                updateInterruptedAlertIfCurrent(
+                    sessionID: sessionID,
+                    expectedRevision: expectedRevision,
+                    title: title,
+                    reason: reason,
+                    hasCommittedAudio: false,
+                    recoveryPath: path,
+                    disposition: .emptyCleaned,
+                    cleanupNote: result.cacheClearError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
+                )
+            }
+        case .success:
+            if allowAlertMutation {
+                updateInterruptedAlertIfCurrent(
+                    sessionID: sessionID,
+                    expectedRevision: expectedRevision,
+                    title: title,
+                    reason: reason,
+                    hasCommittedAudio: false,
+                    recoveryPath: path,
+                    disposition: .emptyRetained
+                )
+            }
+        case .failure(let error):
+            if revision == expectedRevision, operation == nil {
+                errorMessage = "无法清理空恢复目录：\(error.localizedDescription)"
+            }
+            if allowAlertMutation {
+                updateInterruptedAlertIfCurrent(
+                    sessionID: sessionID,
+                    expectedRevision: expectedRevision,
+                    title: title,
+                    reason: reason,
+                    hasCommittedAudio: false,
+                    recoveryPath: path,
+                    disposition: .emptyRetained,
+                    cleanupNote: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    private func reconcileCheckingInterruptedAlert(
+        _ alert: InterruptedSessionAlert,
+        expectedRevision: Int,
+        allowAlertMutation: Bool
+    ) async {
+        guard revision == expectedRevision, operation == nil else { return }
+        let path = Self.standardizedPath(alert.recoveryPath)
+
+        if let record = records.first(where: { $0.snapshot.sessionID == alert.sessionID }) {
+            notifyRecordingCompletedIfNeeded(record.snapshot)
+            clearSessionTitle(for: alert.sessionID)
+            if allowAlertMutation {
+                resolveCheckingInterruptedAlert(for: alert.sessionID, recoveryPath: path)
+            }
+            return
+        }
+        if let pending = pendingRecoveries.first(where: { $0.sessionID == alert.sessionID || (!path.isEmpty && $0.recoveryPath == path) }) {
+            if allowAlertMutation {
+                resolveCheckingInterruptedAlert(for: alert.sessionID, recoveryPath: pending.recoveryPath)
+            }
+            return
+        }
+        if allowAlertMutation {
+            guard !active, interruptedAlert == alert else { return }
+        }
+
+        await refreshLibrary(autoSelectIfEmpty: false)
+        guard revision == expectedRevision, operation == nil else { return }
+
+        if let record = records.first(where: { $0.snapshot.sessionID == alert.sessionID }) {
+            notifyRecordingCompletedIfNeeded(record.snapshot)
+            clearSessionTitle(for: alert.sessionID)
+            if allowAlertMutation {
+                resolveCheckingInterruptedAlert(for: alert.sessionID, recoveryPath: path)
+            }
+            return
+        }
+        if let pending = pendingRecoveries.first(where: { $0.sessionID == alert.sessionID || (!path.isEmpty && $0.recoveryPath == path) }) {
+            if allowAlertMutation {
+                resolveCheckingInterruptedAlert(for: alert.sessionID, recoveryPath: pending.recoveryPath)
+            }
+            return
+        }
+        if allowAlertMutation {
+            guard !active, interruptedAlert == alert else { return }
+        }
+
+        let env = hostWatchEnvironment
+        guard !path.isEmpty else {
+            let cacheError: String? = await Task.detached(priority: .utility) {
+                do {
+                    let paths = try HostPaths(environment: env)
+                    try HostTransport.clearFailedCache(sessionID: alert.sessionID, paths: paths)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            guard revision == expectedRevision, operation == nil else { return }
+            if let cacheError {
+                errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
+            } else if errorMessage?.hasPrefix("无法清除上次失败会话缓存：") == true {
+                errorMessage = nil
+            }
+            clearSessionTitle(for: alert.sessionID)
+            if allowAlertMutation {
+                updateInterruptedAlertIfCurrent(
+                    sessionID: alert.sessionID,
+                    expectedRevision: expectedRevision,
+                    title: alert.title,
+                    reason: alert.reason,
+                    hasCommittedAudio: false,
+                    recoveryPath: path,
+                    disposition: alert.hasCommittedAudio ? .materialsMissing : .emptyCleaned,
+                    cleanupNote: cacheError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
+                )
+            }
+            return
+        }
+
+        var fallback = SessionSnapshot(sessionID: alert.sessionID, recoveryPath: path)
+        fallback.state = .failed
+        fallback.failureReason = alert.reason
+        let inspectionResult = await inspectRecovery(path, fallback)
+        guard revision == expectedRevision, operation == nil else { return }
+
+        if let record = records.first(where: { $0.snapshot.sessionID == alert.sessionID }) {
+            notifyRecordingCompletedIfNeeded(record.snapshot)
+            clearSessionTitle(for: alert.sessionID)
+            if allowAlertMutation {
+                resolveCheckingInterruptedAlert(for: alert.sessionID, recoveryPath: path)
+            }
+            return
+        }
+        if let pending = pendingRecoveries.first(where: { $0.sessionID == alert.sessionID || $0.recoveryPath == path }) {
+            if allowAlertMutation {
+                resolveCheckingInterruptedAlert(for: alert.sessionID, recoveryPath: pending.recoveryPath)
+            }
+            return
+        }
+        if allowAlertMutation {
+            guard !active, interruptedAlert == alert else { return }
+        }
+
+        switch inspectionResult {
+        case .success(nil):
+            await refreshLibrary(autoSelectIfEmpty: false)
+            guard revision == expectedRevision, operation == nil else { return }
+            if let record = records.first(where: { $0.snapshot.sessionID == alert.sessionID }) {
+                notifyRecordingCompletedIfNeeded(record.snapshot)
+                clearSessionTitle(for: alert.sessionID)
+                if allowAlertMutation {
+                    resolveCheckingInterruptedAlert(for: alert.sessionID, recoveryPath: path)
+                }
+                return
+            }
+            let cacheError: String? = await Task.detached(priority: .utility) {
+                do {
+                    let paths = try HostPaths(environment: env)
+                    try HostTransport.clearFailedCache(sessionID: alert.sessionID, paths: paths)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            guard revision == expectedRevision, operation == nil else { return }
+            if let cacheError {
+                errorMessage = "无法清除上次失败会话缓存：\(cacheError)"
+            } else if errorMessage?.hasPrefix("无法清除上次失败会话缓存：") == true {
+                errorMessage = nil
+            }
+            clearSessionTitle(for: alert.sessionID)
+            if allowAlertMutation {
+                updateInterruptedAlertIfCurrent(
+                    sessionID: alert.sessionID,
+                    expectedRevision: expectedRevision,
+                    title: alert.title,
+                    reason: alert.reason,
+                    hasCommittedAudio: false,
+                    recoveryPath: path,
+                    disposition: alert.hasCommittedAudio ? .materialsMissing : .emptyCleaned,
+                    cleanupNote: cacheError.map { "会话状态缓存未能清除（\($0)），稍后将自动重试。" }
+                )
+            }
+        case .success(let inspection?):
+            if inspection.locked { return }
+            if inspection.isEmpty {
+                await cleanupEmptyRecovery(
+                    sessionID: alert.sessionID,
+                    path: path,
+                    title: alert.title,
+                    reason: alert.reason,
+                    expectedRevision: expectedRevision,
+                    allowAlertMutation: allowAlertMutation
+                )
+                return
+            }
+            _ = enqueuePendingRecovery(
+                sessionID: alert.sessionID,
+                recoveryPath: path,
+                startedAt: inspection.snapshot.startedAt,
+                committedSeconds: Double(inspection.timelineFrames) / 48_000.0,
+                title: alert.title,
+                status: .queued,
+                failureReason: alert.reason,
+                allowIgnored: true
+            )
+            if allowAlertMutation {
+                updateInterruptedAlertIfCurrent(
+                    sessionID: alert.sessionID,
+                    expectedRevision: expectedRevision,
+                    title: alert.title,
+                    reason: alert.reason,
+                    hasCommittedAudio: true,
+                    recoveryPath: path,
+                    disposition: .hasCommittedAudio
+                )
+            }
+            scheduleNextRecovery()
+        case .failure(let error):
+            _ = enqueuePendingRecovery(
+                sessionID: alert.sessionID,
+                recoveryPath: path,
+                startedAt: ISO8601DateFormatter().string(from: Date()),
+                committedSeconds: 0,
+                title: alert.title,
+                status: .failed(error.localizedDescription),
+                failureReason: alert.reason,
+                allowIgnored: true
+            )
+            if allowAlertMutation {
+                updateInterruptedAlertIfCurrent(
+                    sessionID: alert.sessionID,
+                    expectedRevision: expectedRevision,
+                    title: alert.title,
+                    reason: alert.reason,
+                    hasCommittedAudio: true,
+                    recoveryPath: path,
+                    disposition: .hasCommittedAudio
+                )
+            }
         }
     }
 

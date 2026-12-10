@@ -317,7 +317,7 @@ private struct RecordingPanelView: View {
                     ProgressView().controlSize(.small).scaleEffect(0.75).accessibilityHidden(true)
                     Text(alert.panelEmptyMessage)
                 }.font(.system(size: 11))
-            case .emptyCleaned:
+            case .emptyCleaned, .materialsMissing:
                 VStack(alignment: .leading, spacing: 4) {
                     Text(alert.panelEmptyMessage).font(.system(size: 11)).foregroundStyle(.secondary)
                     if let note = alert.cleanupNote {

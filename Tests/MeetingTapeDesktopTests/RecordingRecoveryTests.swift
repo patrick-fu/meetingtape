@@ -1439,3 +1439,296 @@ func acceptRecoveredTriggersMinutesAndTranscriptionEvenWhenRefreshLibraryPrepopu
     }
     #expect(minutesEvents == [sessionID])
 }
+
+
+// MARK: - 18. Checking Alert Reconciles Across Real status == nil (External Recovery, External Delete, Unlocked Dir, Session Switch)
+
+@Test @MainActor
+func checkingAlertReconcilesWhenRealStatusReturnsNilOrSwitchesSession() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-status-nil-\(UUID().uuidString)")
+    let outDir = root.appendingPathComponent("recordings")
+    let stateDirA = root.appendingPathComponent("stateA")
+    let stateDirB = root.appendingPathComponent("stateB")
+    let stateDirC = root.appendingPathComponent("stateC")
+    let stateDirD = root.appendingPathComponent("stateD")
+    let transcriptionDir = root.appendingPathComponent("transcription")
+    for dir in [outDir, stateDirA, stateDirB, stateDirC, stateDirD, transcriptionDir] {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // Seed an existing recording to verify selection / filter / query are never hijacked
+    let existingAudio = outDir.appendingPathComponent("meetingtape-existing.m4a")
+    try makeDummyAudioFile(at: existingAudio)
+    var existingSnap = SessionSnapshot(sessionID: "existing-session", recoveryPath: "")
+    existingSnap.state = .completed
+    existingSnap.outputPath = existingAudio.path
+    existingSnap.startedAt = "2026-01-01T08:00:00Z"
+    existingSnap.elapsedSeconds = 1.0
+    let existingMeta = outDir.appendingPathComponent("meetingtape-existing.json")
+    try JSONEncoder().encode(existingSnap).write(to: existingMeta)
+
+    let suite = root.lastPathComponent
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(outDir.path, forKey: "outputDirectory")
+
+    // Part A: Real HostTransport.querySnapshot(.status) folds external CLI's .completed cache to nil
+    let hostPathsA = try HostPaths(environment: ["MEETINGTAPE_STATE_DIR": stateDirA.path])
+    let extSessionID = UUID().uuidString.lowercased()
+    let extDir = outDir.appendingPathComponent(".meetingtape-\(extSessionID).recovery", isDirectory: true)
+    try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    var activeSnapA = SessionSnapshot(sessionID: extSessionID, recoveryPath: extDir.path)
+    activeSnapA.state = .recording
+    var liveStoreA: RecoveryStore? = try RecoveryStore(directory: extDir, keepRaw: false, snapshot: activeSnapA)
+    try liveStoreA?.append(stereo: Array(repeating: 0.15, count: 9_600), rawMicrophone: nil, at: 0)
+    activeSnapA.elapsedSeconds = 0.1
+    activeSnapA.committedSeconds = 0.1
+    try liveStoreA?.checkpoint(activeSnapA)
+
+    var failedSnapA = activeSnapA
+    failedSnapA.state = .failed
+    failedSnapA.failureReason = "Host exited before lock release"
+    try SessionCache.store(failedSnapA, paths: hostPathsA)
+
+    let transcriptionA = TranscriptionModel(storeRoot: transcriptionDir, pollInterval: .seconds(60)) { false }
+    let modelA = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captionsA"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("libraryA")),
+        defaults: defaults,
+        transcription: transcriptionA,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDirA.path],
+        runRecordingCommand: { arguments in
+            if arguments.first == "status" {
+                return try HostTransport.querySnapshot(.status, paths: hostPathsA)
+            }
+            return nil
+        }
+    )
+    defer { modelA.stopMonitoring() }
+
+    transcriptionA.launch()
+    let clock = ContinuousClock()
+    let readyDeadline = clock.now + .seconds(2)
+    while !transcriptionA.stateLoaded && clock.now < readyDeadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+
+    await modelA.refreshLibrary()
+    modelA.select(existingAudio.path)
+    modelA.filter = "starred"
+    modelA.query = "keep-me"
+    modelA.snapshot = activeSnapA
+    modelA.activeTitle = "外部CLI恢复会议"
+
+    var minutesEvents: [String] = []
+    modelA.minutes.onRecordingCompleted = { id, _ in
+        minutesEvents.append(id)
+    }
+
+    // Poll while writer.lock is still held -> alert enters .checking
+    await modelA.poll()
+    #expect(modelA.snapshot == nil)
+    #expect(modelA.interruptedAlert?.disposition == .checking)
+    #expect(modelA.pendingRecoveries.isEmpty)
+
+    // Release writer.lock and run real external CLI recovery (writes .m4a + .json, removes .recovery, updates cache to .completed)
+    liveStoreA = nil
+    let recoveredA = try HostTransport.recover(directory: extDir.path, outputDirectory: outDir.path, paths: hostPathsA)
+    #expect(recoveredA.state == .completed)
+    #expect(!FileManager.default.fileExists(atPath: extDir.path))
+    // Confirm the REAL HostTransport.querySnapshot(.status) folds .completed to nil!
+    #expect(try HostTransport.querySnapshot(.status, paths: hostPathsA) == nil)
+
+    let refreshesBefore = await transcriptionA.worker.refreshCount
+
+    // Idle poll receives nil -> must refresh library, discover the record, notify minutes/transcription, and exit .checking
+    await modelA.poll()
+
+    let discoveredA = try #require(modelA.records.first { $0.snapshot.sessionID == extSessionID })
+    #expect(discoveredA.title == "外部CLI恢复会议")
+    let alertA = try #require(modelA.interruptedAlert)
+    #expect(alertA.disposition == .hasCommittedAudio)
+    #expect(alertA.hasCommittedAudio == true)
+    let bannerA = alertA.bannerDetail(pending: nil, recovered: true)
+    #expect(!bannerA.contains("正在检查"))
+    #expect(bannerA.contains("已自动恢复到资料库"))
+    // Non-hijacking invariants
+    #expect(modelA.snapshot == nil)
+    #expect(modelA.selectedID == existingAudio.path)
+    #expect(modelA.filter == "starred")
+    #expect(modelA.query == "keep-me")
+    #expect(minutesEvents == [extSessionID])
+
+    let refreshDeadline = clock.now + .seconds(2)
+    while (await transcriptionA.worker.refreshCount) <= refreshesBefore && clock.now < refreshDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(await transcriptionA.worker.refreshCount > refreshesBefore)
+
+    // Subsequent poll returning nil must not duplicate records or minutes notifications
+    await modelA.poll()
+    #expect(modelA.records.filter { $0.snapshot.sessionID == extSessionID }.count == 1)
+    #expect(minutesEvents == [extSessionID])
+
+    // Part B: Recovery directory externally deleted with NO output while status returns nil -> never stuck in .checking
+    let hostPathsB = try HostPaths(environment: ["MEETINGTAPE_STATE_DIR": stateDirB.path])
+    let deletedSessionID = UUID().uuidString.lowercased()
+    let deletedDir = outDir.appendingPathComponent(".meetingtape-\(deletedSessionID).recovery", isDirectory: true)
+    try FileManager.default.createDirectory(at: deletedDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    var activeSnapB = SessionSnapshot(sessionID: deletedSessionID, recoveryPath: deletedDir.path)
+    activeSnapB.state = .recording
+    var liveStoreB: RecoveryStore? = try RecoveryStore(directory: deletedDir, keepRaw: false, snapshot: activeSnapB)
+    try liveStoreB?.append(stereo: Array(repeating: 0.15, count: 9_600), rawMicrophone: nil, at: 0)
+    activeSnapB.elapsedSeconds = 0.1
+    activeSnapB.committedSeconds = 0.1
+    try liveStoreB?.checkpoint(activeSnapB)
+
+    var failedSnapB = activeSnapB
+    failedSnapB.state = .failed
+    failedSnapB.failureReason = "Host terminated"
+    try SessionCache.store(failedSnapB, paths: hostPathsB)
+
+    let modelB = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captionsB"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("libraryB")),
+        defaults: defaults,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDirB.path],
+        runRecordingCommand: { arguments in
+            if arguments.first == "status" {
+                return try HostTransport.querySnapshot(.status, paths: hostPathsB)
+            }
+            return nil
+        }
+    )
+    modelB.snapshot = activeSnapB
+    modelB.activeTitle = "被外部删除目录的会议"
+
+    await modelB.poll()
+    #expect(modelB.interruptedAlert?.disposition == .checking)
+
+    // Release lock, delete recovery directory externally with no .m4a/.json produced, clear cache so status == nil
+    liveStoreB = nil
+    try FileManager.default.removeItem(at: deletedDir)
+    try HostTransport.clearFailedCache(sessionID: deletedSessionID, paths: hostPathsB)
+    #expect(try HostTransport.querySnapshot(.status, paths: hostPathsB) == nil)
+
+    await modelB.poll()
+    #expect(!modelB.records.contains { $0.snapshot.sessionID == deletedSessionID })
+    #expect(modelB.pendingRecoveries.isEmpty)
+    let alertB = try #require(modelB.interruptedAlert)
+    #expect(alertB.disposition == .materialsMissing)
+    #expect(alertB.disposition != .checking)
+    #expect(!alertB.panelEmptyMessage.contains("正在检查"))
+    #expect(!alertB.bannerDetail(pending: nil, recovered: false).contains("正在检查"))
+    #expect(!alertB.bannerDetail(pending: nil, recovered: false).contains("仍保留在本地"))
+
+    // Part C: status returns nil while unlocked .recovery STILL exists on disk -> re-inspects, enqueues, and recovers
+    let hostPathsC = try HostPaths(environment: ["MEETINGTAPE_STATE_DIR": stateDirC.path])
+    let remainingSessionID = UUID().uuidString.lowercased()
+    let remainingDir = outDir.appendingPathComponent(".meetingtape-\(remainingSessionID).recovery", isDirectory: true)
+    try FileManager.default.createDirectory(at: remainingDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    var activeSnapC = SessionSnapshot(sessionID: remainingSessionID, recoveryPath: remainingDir.path)
+    activeSnapC.state = .recording
+    var liveStoreC: RecoveryStore? = try RecoveryStore(directory: remainingDir, keepRaw: false, snapshot: activeSnapC)
+    try liveStoreC?.append(stereo: Array(repeating: 0.15, count: 9_600), rawMicrophone: nil, at: 0)
+    activeSnapC.elapsedSeconds = 0.1
+    activeSnapC.committedSeconds = 0.1
+    try liveStoreC?.checkpoint(activeSnapC)
+
+    var failedSnapC = activeSnapC
+    failedSnapC.state = .failed
+    failedSnapC.failureReason = "Cache cleared externally"
+    try SessionCache.store(failedSnapC, paths: hostPathsC)
+
+    let modelC = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captionsC"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("libraryC")),
+        defaults: defaults,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDirC.path],
+        runRecordingCommand: { arguments in
+            switch arguments.first {
+            case "status":
+                return try HostTransport.querySnapshot(.status, paths: hostPathsC)
+            case "recover":
+                let rest = Array(arguments.dropFirst()).filter { $0 != "--json" }
+                return try RecordingRecovery.recover(directory: rest[0], outputDirectory: rest[2])
+            default:
+                return nil
+            }
+        }
+    )
+    modelC.snapshot = activeSnapC
+    modelC.activeTitle = "缓存清空但目录仍在会议"
+
+    await modelC.poll()
+    #expect(modelC.interruptedAlert?.disposition == .checking)
+
+    // Release lock and clear cache so status == nil, while recovery directory stays on disk
+    liveStoreC = nil
+    try HostTransport.clearFailedCache(sessionID: remainingSessionID, paths: hostPathsC)
+    #expect(try HostTransport.querySnapshot(.status, paths: hostPathsC) == nil)
+
+    await modelC.poll()
+    #expect(modelC.interruptedAlert?.disposition == .hasCommittedAudio)
+    await modelC.waitForRecoveriesToSettle()
+    #expect(modelC.records.contains { $0.snapshot.sessionID == remainingSessionID && $0.title == "缓存清空但目录仍在会议" })
+    #expect(!FileManager.default.fileExists(atPath: remainingDir.path))
+
+    // Part D: Switching to a new live session while previous alert is .checking discovers external recovery without hijacking the new live session
+    let hostPathsD = try HostPaths(environment: ["MEETINGTAPE_STATE_DIR": stateDirD.path])
+    let switchedOldID = UUID().uuidString.lowercased()
+    let switchedOldDir = outDir.appendingPathComponent(".meetingtape-\(switchedOldID).recovery", isDirectory: true)
+    try FileManager.default.createDirectory(at: switchedOldDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    var activeSnapD = SessionSnapshot(sessionID: switchedOldID, recoveryPath: switchedOldDir.path)
+    activeSnapD.state = .recording
+    var liveStoreD: RecoveryStore? = try RecoveryStore(directory: switchedOldDir, keepRaw: false, snapshot: activeSnapD)
+    try liveStoreD?.append(stereo: Array(repeating: 0.15, count: 9_600), rawMicrophone: nil, at: 0)
+    activeSnapD.elapsedSeconds = 0.1
+    activeSnapD.committedSeconds = 0.1
+    try liveStoreD?.checkpoint(activeSnapD)
+
+    var failedSnapD = activeSnapD
+    failedSnapD.state = .failed
+    failedSnapD.failureReason = "Host restarted into new session"
+    try SessionCache.store(failedSnapD, paths: hostPathsD)
+
+    var liveNewSnap = SessionSnapshot(
+        sessionID: "new-live-session-\(UUID().uuidString.lowercased())",
+        recoveryPath: outDir.appendingPathComponent(".meetingtape-new-live.recovery").path
+    )
+    liveNewSnap.state = .recording
+    liveNewSnap.startedAt = "2026-01-01T12:00:00Z"
+
+    let harnessD = GatedCommandHarness(status: failedSnapD, gateRecover: false)
+    let modelD = AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captionsD"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("libraryD")),
+        defaults: defaults,
+        hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDirD.path],
+        runRecordingCommand: harnessD.run
+    )
+    await modelD.refreshLibrary()
+    modelD.select(existingAudio.path)
+    modelD.filter = "starred"
+    modelD.query = "keep-me"
+    modelD.snapshot = activeSnapD
+    modelD.activeTitle = "切换前旧会议"
+
+    await modelD.poll()
+    #expect(modelD.interruptedAlert?.disposition == .checking)
+
+    // External CLI recovers old session and starts a brand-new live session
+    liveStoreD = nil
+    _ = try HostTransport.recover(directory: switchedOldDir.path, outputDirectory: outDir.path, paths: hostPathsD)
+    await harnessD.setStatus(liveNewSnap)
+
+    await modelD.poll()
+    #expect(modelD.snapshot?.sessionID == liveNewSnap.sessionID)
+    #expect(modelD.active == true)
+    #expect(modelD.interruptedAlert == nil)
+    #expect(modelD.selectedID == existingAudio.path)
+    #expect(modelD.filter == "starred")
+    #expect(modelD.query == "keep-me")
+    #expect(modelD.records.contains { $0.snapshot.sessionID == switchedOldID && $0.title == "切换前旧会议" })
+}
