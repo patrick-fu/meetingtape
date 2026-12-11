@@ -1,3 +1,4 @@
+import MeetingTapeCore
 import Foundation
 import CryptoKit
 import Darwin
@@ -243,9 +244,7 @@ public actor MeetingMinutesStore {
     private nonisolated static let maxBytes = 32 * 1_048_576
 
     public init(directory: URL? = nil) {
-        let library = ProcessInfo.processInfo.environment["MEETINGTAPE_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape")
-        self.directory = directory ?? library.appendingPathComponent("MeetingMinutes")
+        self.directory = directory ?? AppStoragePaths.defaultLibraryDirectory().appendingPathComponent("MeetingMinutes")
     }
 
     public func load(sessionID: String) throws -> [MeetingMinutesVersion] { try readSnapshot(sessionID: sessionID) }

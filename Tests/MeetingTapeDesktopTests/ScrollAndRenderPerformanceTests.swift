@@ -1,12 +1,24 @@
 import AVFoundation
 import AppKit
-import Combine
 import Foundation
+import Observation
+import os
 import SwiftUI
 import Testing
 @testable import MeetingTapeCore
 @testable import MeetingTapeDesktop
 @testable import MeetingTapeTranscription
+
+@MainActor
+private func makeIsolatedModel(root: URL, suite: String) throws -> AppModel {
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    return AppModel(
+        liveCaptions: LiveCaptionModel(enabled: false, store: LiveCaptionStore(directory: root.appendingPathComponent("captions"))),
+        files: LibraryFiles(directory: root.appendingPathComponent("library")),
+        defaults: defaults,
+        transcription: TranscriptionModel(storeRoot: root.appendingPathComponent("transcription"), checkCredentials: { false })
+    )
+}
 
 @MainActor
 private func makeSyntheticRecords(count: Int) -> [RecordingItem] {
@@ -73,24 +85,42 @@ private func writeSilentWave(to url: URL, durationSeconds: Double = 0.2) throws 
     try file.write(from: buffer)
 }
 
+private final class InvalidationCounter: @unchecked Sendable {
+    private let count = OSAllocatedUnfairLock(initialState: 0)
+    func increment() { count.withLock { $0 += 1 } }
+    var value: Int { count.withLock { $0 } }
+}
+
 @Test @MainActor
-func largeTranscriptSectionLayoutsLazilyAndReusesComparisonCache() throws {
+func defaultStoragePathsNeverTargetUserApplicationSupportUnderTests() async throws {
+    let userSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("MeetingTape")
+        .standardizedFileURL.path
+    #expect(AppStoragePaths.isRunningUnderTestRunner())
+    let libDir = AppStoragePaths.defaultLibraryDirectory(environment: [:]).standardizedFileURL.path
+    let trDir = AppStoragePaths.defaultTranscriptionDirectory(environment: [:]).standardizedFileURL.path
+    #expect(!libDir.hasPrefix(userSupport))
+    #expect(!trDir.hasPrefix(userSupport))
+    let filesDir = await LibraryFiles().directory.standardizedFileURL.path
+    #expect(filesDir != userSupport)
+}
+
+@Test @MainActor
+func largeTranscriptSectionLayoutsLazilyAndReusesComparisonCache() async throws {
     _ = NSApplication.shared
 
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-perf-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
     let suite = "meetingtape-perf-\(UUID().uuidString)"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let model = AppModel(
-        liveCaptions: LiveCaptionModel(enabled: false),
-        defaults: defaults,
-        transcription: TranscriptionModel(checkCredentials: { false })
-    )
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let model = try makeIsolatedModel(root: root, suite: suite)
+
     model.records = makeSyntheticRecords(count: 55)
     #expect(model.visibleRecords.count == 55)
     #expect(model.visibleRecords.first?.id == "/tmp/meetingtape-bench-0.m4a")
     #expect(model.visibleRecords.last?.id == "/tmp/meetingtape-bench-54.m4a")
 
-    let (moss, qwen) = makeSyntheticTranscriptPair(primaryCount: 1200, otherCount: 200)
+    let (moss, qwen) = makeSyntheticTranscriptPair(primaryCount: 2800, otherCount: 250)
     let item = model.records[0]
     var mossRun = TranscriptRun(model: .moss, revision: "bench", sources: [.system, .microphone])
     mossRun.sources[0].state = .succeeded
@@ -100,7 +130,7 @@ func largeTranscriptSectionLayoutsLazilyAndReusesComparisonCache() throws {
     qwenRun.sources[1].state = .succeeded
     let task = TranscriptionTask(
         schemaVersion: 2,
-        id: "bench-task-1200",
+        id: "bench-task-2800",
         inputPath: item.url.path,
         inputSHA256: "bench",
         sessionID: item.snapshot.sessionID,
@@ -113,11 +143,15 @@ func largeTranscriptSectionLayoutsLazilyAndReusesComparisonCache() throws {
     )
     model.transcription.tasks = [task]
     model.transcription.results = [task.id: [.moss: moss, .qwen: qwen]]
+    await model.transcription.prepareComparison(for: task.id, activeModel: .moss)
+    #expect(model.transcription.comparisonBuildCount == 1)
 
+    let detail = model.detailState.entry(for: item.id)
     let view = ScrollView {
         LazyVStack(alignment: .leading, spacing: 25) {
             TranscriptSection(
                 item: item,
+                detail: detail,
                 recordingActive: false,
                 playbackDisabled: false,
                 onPlaySegment: { _ in }
@@ -125,7 +159,7 @@ func largeTranscriptSectionLayoutsLazilyAndReusesComparisonCache() throws {
         }.padding(31)
     }
     .frame(width: 720, height: 640)
-    .environmentObject(model.transcription)
+    .environment(model.transcription)
 
     let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 720, height: 640),
@@ -139,7 +173,6 @@ func largeTranscriptSectionLayoutsLazilyAndReusesComparisonCache() throws {
     hosting.layoutSubtreeIfNeeded()
     #expect(model.transcription.comparisonBuildCount == 1)
 
-    // Subsequent re-layout reuses the cached comparison index without rebuilding it.
     hosting.needsLayout = true
     hosting.layoutSubtreeIfNeeded()
     #expect(model.transcription.comparisonBuildCount == 1)
@@ -165,15 +198,14 @@ func recordingItemDateCachesAndUpdatesOnSnapshotChange() throws {
 }
 
 @Test @MainActor
-func visibleRecordsCacheTracksFiltersSearchAndMutations() throws {
+func visibleRecordsCacheTracksFiltersSearchAndMutationsWithoutTouchingUserLibrary() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-vis-\(UUID().uuidString)")
     let suite = "meetingtape-vis-\(UUID().uuidString)"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let model = AppModel(
-        liveCaptions: LiveCaptionModel(enabled: false),
-        defaults: defaults,
-        transcription: TranscriptionModel(checkCredentials: { false })
-    )
+    let model = try makeIsolatedModel(root: root, suite: suite)
+    defer {
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
+    }
 
     let calendar = Calendar.current
     let todayNoon = try #require(calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date()))
@@ -207,71 +239,80 @@ func visibleRecordsCacheTracksFiltersSearchAndMutations() throws {
     model.toggleStar("/tmp/v2.m4a")
     model.filter = "starred"
     #expect(model.visibleRecords.map(\.id) == ["/tmp/v2.m4a", "/tmp/v1.m4a"])
+
+    await model.flushPersistence()
+    let saved = try await LibraryFiles(directory: root.appendingPathComponent("library")).load()
+    #expect(saved.count == 2)
 }
 
 @Test @MainActor
-func playbackUpdatesDoNotNotifyAppModelAndTimerStopsOnPauseAndEOF() async throws {
+func playbackUpdatesDoNotInvalidateLibraryAndPauseSyncsProgress() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-play-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let wavURL = root.appendingPathComponent("sample.wav")
-    try writeSilentWave(to: wavURL, durationSeconds: 0.2)
-
     let suite = "meetingtape-play-\(UUID().uuidString)"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let model = AppModel(
-        liveCaptions: LiveCaptionModel(enabled: false),
-        defaults: defaults,
-        transcription: TranscriptionModel(checkCredentials: { false })
-    )
+    let model = try makeIsolatedModel(root: root, suite: suite)
+    defer {
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    let wavURL = root.appendingPathComponent("sample.wav")
+    try writeSilentWave(to: wavURL, durationSeconds: 3.0)
     var snap = SessionSnapshot(sessionID: "p1", processID: 1, startedAt: "2026-12-11T08:00:00Z", recoveryPath: root.path)
     snap.outputPath = wavURL.path
     model.records = [RecordingItem(snapshot: snap, title: "测试音频")]
     model.selectedID = wavURL.path
 
-    var appModelNotifications = 0
-    var playbackNotifications = 0
-    let appCancellable = model.objectWillChange.sink { _ in appModelNotifications += 1 }
-    let playCancellable = model.playback.objectWillChange.sink { _ in playbackNotifications += 1 }
-    defer {
-        appCancellable.cancel()
-        playCancellable.cancel()
+    let libraryInvalidations = InvalidationCounter()
+    let playbackInvalidations = InvalidationCounter()
+    withObservationTracking {
+        _ = model.library.visibleRecords
+        _ = model.library.selectedID
+        _ = model.isRecordingActive
+    } onChange: {
+        libraryInvalidations.increment()
+    }
+    withObservationTracking {
+        _ = model.playback.seconds
+        _ = model.playback.waveform
+    } onChange: {
+        playbackInvalidations.increment()
     }
 
-    // Direct playback state mutations must only notify PlaybackState, never AppModel.
     model.playbackSeconds = 1.5
     model.waveform = Waveform(system: [0.1, 0.2], microphone: [0.3, 0.4])
-    #expect(appModelNotifications == 0)
-    #expect(playbackNotifications >= 2)
+    #expect(libraryInvalidations.value == 0)
+    #expect(playbackInvalidations.value > 0)
 
-    // Start real playback (skip live audio hardware checks only if headless environment rejects playback).
     model.togglePlayback()
     guard model.playing else { return }
     #expect(model.isPlaybackTimerActive == true)
-    #expect(appModelNotifications == 0)
+    #expect(libraryInvalidations.value == 0)
 
-    // Pause immediately stops the polling task.
+    // Seek mid-clip and pause immediately: playbackSeconds must reflect player.currentTime synchronously.
+    model.seek(1.5)
     model.togglePlayback()
     #expect(model.playing == false)
     #expect(model.isPlaybackTimerActive == false)
-    #expect(appModelNotifications == 0)
+    #expect(model.playbackSeconds >= 1.5)
+    #expect(libraryInvalidations.value == 0)
 
-    // Resume and let the short silent clip reach EOF -> task stops itself.
+    // Seek near EOF, resume, and let clip finish via AVAudioPlayerDelegate -> stops task automatically.
+    model.seek(2.85)
     model.togglePlayback()
     #expect(model.isPlaybackTimerActive == true)
     let deadline = ContinuousClock().now.advanced(by: .seconds(2))
     while model.isPlaybackTimerActive && ContinuousClock().now < deadline {
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(25))
     }
     #expect(model.playing == false)
     #expect(model.isPlaybackTimerActive == false)
-    #expect(appModelNotifications == 0)
+    #expect(libraryInvalidations.value == 0)
 }
 
 @Test @MainActor
-func transcriptionRefreshSkipsDuplicatePublishesAndTargetedEvictionKeepsOtherTasksCached() async throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-tr-dedup-\(UUID().uuidString)")
+func transcriptionSlotsIsolateTasksAndNeverServeStaleComparisonAfterFailedOrDroppedRefresh() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-tr-iso-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
     let store = try TranscriptionStore(root: root)
 
@@ -309,50 +350,120 @@ func transcriptionRefreshSkipsDuplicatePublishesAndTargetedEvictionKeepsOtherTas
 
     let transcription = TranscriptionModel(storeRoot: root, checkCredentials: { false })
     _ = await transcription.refresh()
-    #expect(transcription.tasks.count == 2)
-    #expect(transcription.task(for: "/tmp/dedup-a.m4a")?.id == taskA.id)
-
-    var publishCount = 0
-    let cancellable = transcription.objectWillChange.sink { _ in publishCount += 1 }
-    defer { cancellable.cancel() }
-
-    // Unchanged refresh must not emit objectWillChange.
-    _ = await transcription.refresh()
-    _ = await transcription.refresh()
-    #expect(publishCount == 0)
-
-    // Comparison index is built once per task and reused across model switches.
+    await transcription.prepareComparison(for: taskA.id, activeModel: .qwen)
+    await transcription.prepareComparison(for: taskB.id, activeModel: .qwen)
     #expect(transcription.comparison(for: taskA.id, activeModel: .qwen).differingIDs == [0])
-    #expect(transcription.comparison(for: taskA.id, activeModel: .moss).differingIDs == [0])
     #expect(transcription.comparison(for: taskB.id, activeModel: .qwen).differingIDs.isEmpty)
     #expect(transcription.comparisonBuildCount == 2)
 
-    // Updating only taskA invalidates taskA's comparison cache while preserving taskB's cache.
+    let slotA = transcription.slot(for: taskA.id)
+    let slotB = transcription.slot(for: taskB.id)
+    let versionBBefore = slotB.version
+    let slotBInvalidations = InvalidationCounter()
+    withObservationTracking {
+        _ = slotB.results
+        _ = slotB.comparison
+        _ = slotB.version
+    } onChange: {
+        slotBInvalidations.increment()
+    }
+
+    // Rewrite taskA on disk, then simulate a worker refresh whose main-actor apply was skipped before a later refresh!
     try store.write(
         TranscriptResult(model: .moss, revision: "rev-1", segments: [TranscriptSegment(id: 0, start: 0, end: 5, text: "你好，世界！")]),
         to: try store.resultPath(taskA.id, model: .moss, source: .merged)
     )
-    _ = await transcription.refresh()
-    #expect(publishCount > 0)
+    _ = try await transcription.worker.refresh() // advances worker cache without updating main actor
+    _ = await transcription.refresh()            // main actor receives new results even though worker's second refresh saw no new disk delta
 
-    #expect(transcription.comparison(for: taskB.id, activeModel: .qwen).differingIDs.isEmpty)
-    #expect(transcription.comparisonBuildCount == 2)
+    // Stale old comparison on taskA MUST NOT be served; after prepareComparison, taskA reflects new text and taskB stayed untouched.
+    #expect(slotA.comparison == nil)
+    await transcription.prepareComparison(for: taskA.id, activeModel: .qwen)
     #expect(transcription.comparison(for: taskA.id, activeModel: .qwen).differingIDs.isEmpty)
+    #expect(transcription.comparison(for: taskB.id, activeModel: .qwen).differingIDs.isEmpty)
+    #expect(slotB.version == versionBBefore)
+    #expect(slotBInvalidations.value == 0)
     #expect(transcription.comparisonBuildCount == 3)
 }
 
 @Test @MainActor
-func transcriptSectionRendersInLightAndDarkModeWithLazyLayout() throws {
+func symlinkRetargetUpdatesTaskLookupEvenWhenTasksAreUnchanged() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-symlink-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let storeDir = root.appendingPathComponent("transcription")
+    let store = try TranscriptionStore(root: storeDir)
+
+    let realA = root.appendingPathComponent("real-a.m4a")
+    let realB = root.appendingPathComponent("real-b.m4a")
+    FileManager.default.createFile(atPath: realA.path, contents: Data())
+    FileManager.default.createFile(atPath: realB.path, contents: Data())
+    let link = root.appendingPathComponent("alias.m4a")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: realA)
+
+    var run = TranscriptRun(model: .qwen, revision: "r1", sources: [.merged])
+    run.sources[0].state = .succeeded
+    let taskA = TranscriptionTask(
+        schemaVersion: 2,
+        id: UUID().uuidString.lowercased(),
+        inputPath: realA.path,
+        inputSHA256: "a",
+        duration: 10,
+        createdAt: "2026-12-11T00:00:00Z",
+        primaryModel: .qwen,
+        runs: [run],
+        recognitionMode: .merged
+    )
+    let taskB = TranscriptionTask(
+        schemaVersion: 2,
+        id: UUID().uuidString.lowercased(),
+        inputPath: realB.path,
+        inputSHA256: "b",
+        duration: 10,
+        createdAt: "2026-12-11T00:01:00Z",
+        primaryModel: .qwen,
+        runs: [run],
+        recognitionMode: .merged
+    )
+    try TranscriptionStore.directory(store.taskDirectory(taskA.id))
+    try store.save(taskA)
+    try TranscriptionStore.directory(store.taskDirectory(taskB.id))
+    try store.save(taskB)
+
+    let transcription = TranscriptionModel(storeRoot: storeDir, checkCredentials: { false })
+    _ = await transcription.refresh()
+    #expect(transcription.task(for: link.path)?.id == taskA.id)
+
+    try FileManager.default.removeItem(at: link)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: realB)
+    #expect(transcription.task(for: link.path)?.id == taskB.id)
+}
+
+@Test @MainActor
+func detailSessionStatePreservesDraftsAndExpandedRowsAcrossOffscreenRecycle() {
+    let store = DetailSessionStore()
+    let entry = store.entry(for: "/tmp/rec-1.m4a")
+    entry.expandedSegmentIDs = [3, 17]
+    entry.readingModel = .moss
+    entry.minutesEditing = true
+    entry.minutesDraft = "未保存的纪要草稿"
+
+    let reacquired = store.entry(for: "/tmp/rec-1.m4a")
+    #expect(reacquired.expandedSegmentIDs == [3, 17])
+    #expect(reacquired.readingModel == .moss)
+    #expect(reacquired.minutesEditing == true)
+    #expect(reacquired.minutesDraft == "未保存的纪要草稿")
+}
+
+@Test @MainActor
+func transcriptSectionRendersInLightAndDarkModeWithLazyLayout() async throws {
     _ = NSApplication.shared
 
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-ui-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
     let suite = "meetingtape-ui-\(UUID().uuidString)"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let model = AppModel(
-        liveCaptions: LiveCaptionModel(enabled: false),
-        defaults: defaults,
-        transcription: TranscriptionModel(checkCredentials: { false })
-    )
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let model = try makeIsolatedModel(root: root, suite: suite)
+
     model.records = makeSyntheticRecords(count: 6)
     let item = model.records[0]
     let (moss, qwen) = makeSyntheticTranscriptPair(primaryCount: 40, otherCount: 20)
@@ -377,6 +488,8 @@ func transcriptSectionRendersInLightAndDarkModeWithLazyLayout() throws {
     )
     model.transcription.tasks = [task]
     model.transcription.results = [task.id: [.moss: moss, .qwen: qwen]]
+    await model.transcription.prepareComparison(for: task.id, activeModel: .moss)
+    let detail = model.detailState.entry(for: item.id)
 
     for appearanceName in [NSAppearance.Name.aqua, NSAppearance.Name.darkAqua] {
         let appearance = try #require(NSAppearance(named: appearanceName))
@@ -384,6 +497,7 @@ func transcriptSectionRendersInLightAndDarkModeWithLazyLayout() throws {
             LazyVStack(alignment: .leading, spacing: 25) {
                 TranscriptSection(
                     item: item,
+                    detail: detail,
                     recordingActive: false,
                     playbackDisabled: false,
                     onPlaySegment: { _ in }
@@ -392,7 +506,7 @@ func transcriptSectionRendersInLightAndDarkModeWithLazyLayout() throws {
         }
         .frame(width: 720, height: 640)
         .background(Color(nsColor: .textBackgroundColor))
-        .environmentObject(model.transcription)
+        .environment(model.transcription)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 640),
@@ -410,4 +524,73 @@ func transcriptSectionRendersInLightAndDarkModeWithLazyLayout() throws {
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
         #expect(rep.pixelsWide > 0 && rep.pixelsHigh > 0)
     }
+}
+
+
+@Test @MainActor
+func taskLookupNotifiesOnNewTaskAndPrefersNewerSamePathTaskAndEvictsMainThreadSlots() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-tr-lru-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let transcription = TranscriptionModel(storeRoot: root, checkCredentials: { false })
+    let sessionID = UUID().uuidString.lowercased()
+    let audioPath = "/tmp/retranscribe-test.m4a"
+
+    let lookupInvalidations = InvalidationCounter()
+    withObservationTracking {
+        _ = transcription.task(for: audioPath, sessionID: sessionID)
+    } onChange: {
+        lookupInvalidations.increment()
+    }
+
+    var run = TranscriptRun(model: .qwen, revision: "r1", sources: [.merged])
+    run.sources[0].state = .succeeded
+    let older = TranscriptionTask(
+        schemaVersion: 2,
+        id: "task-old",
+        inputPath: audioPath,
+        inputSHA256: "old",
+        sessionID: sessionID,
+        duration: 10,
+        createdAt: "2026-12-10T00:00:00Z",
+        primaryModel: .qwen,
+        runs: [run],
+        recognitionMode: .merged
+    )
+    transcription.tasks = [older]
+    #expect(lookupInvalidations.value > 0)
+    #expect(transcription.task(for: audioPath, sessionID: sessionID)?.id == older.id)
+
+    let newerNoSession = TranscriptionTask(
+        schemaVersion: 2,
+        id: "task-new",
+        inputPath: audioPath,
+        inputSHA256: "new",
+        sessionID: nil,
+        duration: 10,
+        createdAt: "2026-12-11T00:00:00Z",
+        primaryModel: .qwen,
+        runs: [run],
+        recognitionMode: .merged
+    )
+    transcription.tasks = [newerNoSession, older]
+    #expect(transcription.task(for: audioPath, sessionID: sessionID)?.id == newerNoSession.id)
+
+    // Session version tracks updates even on older task in same session.
+    let v0 = transcription.sessionVersion(for: sessionID, inputPath: audioPath)
+    transcription.results = [older.id: [.qwen: TranscriptResult(model: .qwen, revision: "r1", segments: [TranscriptSegment(id: 0, start: 0, end: 1, text: "hi")])]]
+    let v1 = transcription.sessionVersion(for: sessionID, inputPath: audioPath)
+    #expect(v1 != v0)
+
+    // Main-thread slot comparison cache evicts beyond 6 tasks.
+    var allResults: [String: [TranscriptModel: TranscriptResult]] = [:]
+    for idx in 0..<7 {
+        let id = "lru-task-\(idx)"
+        allResults[id] = [.qwen: TranscriptResult(model: .qwen, revision: "r1", segments: [TranscriptSegment(id: 0, start: 0, end: 1, text: "t\(idx)")])]
+    }
+    transcription.results = allResults
+    for idx in 0..<7 {
+        await transcription.prepareComparison(for: "lru-task-\(idx)", activeModel: .qwen)
+    }
+    #expect(transcription.slot(for: "lru-task-0").comparison == nil)
+    #expect(transcription.slot(for: "lru-task-6").comparison != nil)
 }

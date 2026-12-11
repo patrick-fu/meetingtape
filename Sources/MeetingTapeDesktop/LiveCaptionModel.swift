@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import MeetingTapeCore
 import MeetingTapeTranscription
 
@@ -13,54 +13,54 @@ protocol LiveCaptionRunning: Actor {
 extension LiveCaptionSession: LiveCaptionRunning {}
 extension LiveCaptionRunning { func retryFailed(at time: Double) async -> Bool { false } }
 
-@MainActor
-final class LiveCaptionModel: ObservableObject {
+@Observable @MainActor
+final class LiveCaptionModel {
     typealias SessionFactory = @MainActor (SessionSnapshot, Double, LiveCaptionStore, CaptionTranslationQueue) -> any LiveCaptionRunning
-    @Published private(set) var enabled: Bool
-    @Published private(set) var translationEnabled: Bool
-    @Published private(set) var targetLanguage: String
-    @Published private(set) var provider: SubtitleTranslationProvider
-    @Published private(set) var recognitionProvider: LiveRecognitionProvider
-    @Published var installingLocal = false { didSet { onInstallingLocalChange?() } }
-    var onInstallingLocalChange: (() -> Void)?
-    var onSessionJobsChange: (() -> Void)?
-    @Published private(set) var localInstallationMessage: String?
-    @Published private(set) var lagSeconds = 0.0
-    @Published private(set) var segments: [LiveCaptionSegment] = []
-    @Published private(set) var message: String?
-    @Published private(set) var connecting = false
-    @Published private(set) var archiveRevision = 0
-    @Published private(set) var hasPendingTranslations = false
-    let store: LiveCaptionStore
-    var onResize: (() -> Void)?
-    private let makeSession: SessionFactory?
-    private let translator: CaptionTranslate?
+    private(set) var enabled: Bool
+    private(set) var translationEnabled: Bool
+    private(set) var targetLanguage: String
+    private(set) var provider: SubtitleTranslationProvider
+    private(set) var recognitionProvider: LiveRecognitionProvider
+    var installingLocal = false { didSet { onInstallingLocalChange?() } }
+    @ObservationIgnored var onInstallingLocalChange: (() -> Void)?
+    @ObservationIgnored var onSessionJobsChange: (() -> Void)?
+    private(set) var localInstallationMessage: String?
+    private(set) var lagSeconds = 0.0
+    private(set) var segments: [LiveCaptionSegment] = []
+    private(set) var message: String?
+    private(set) var connecting = false
+    private(set) var archiveRevision = 0
+    private(set) var hasPendingTranslations = false
+    @ObservationIgnored let store: LiveCaptionStore
+    @ObservationIgnored var onResize: (() -> Void)?
+    @ObservationIgnored private let makeSession: SessionFactory?
+    @ObservationIgnored private let translator: CaptionTranslate?
     private struct Job {
         var sessionID: String
         var service: (any LiveCaptionRunning)?
         var task: Task<Void, Never>
         var finishing = false
     }
-    private var jobs: [Int: Job] = [:]
-    private var translationQueues: [String: CaptionTranslationQueue] = [:]
-    private var pendingTranslationSessions: Set<String> = []
-    private var current: Int?
-    private var revision = 0
-    private var acceptedRevision = 0
-    private var snapshot: SessionSnapshot?
-    private var observedAt = ProcessInfo.processInfo.systemUptime
-    private var coverageAt = -1.0
-    private var terminalRecorded = false
-    private var terminalRecordInFlight = false
+    @ObservationIgnored private var jobs: [Int: Job] = [:]
+    @ObservationIgnored private var translationQueues: [String: CaptionTranslationQueue] = [:]
+    @ObservationIgnored private var pendingTranslationSessions: Set<String> = []
+    @ObservationIgnored private var current: Int?
+    @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var acceptedRevision = 0
+    @ObservationIgnored private var snapshot: SessionSnapshot?
+    @ObservationIgnored private var observedAt = ProcessInfo.processInfo.systemUptime
+    @ObservationIgnored private var coverageAt = -1.0
+    @ObservationIgnored private var terminalRecorded = false
+    @ObservationIgnored private var terminalRecordInFlight = false
     private struct BackgroundFlushError {
         var sessionID: String
         var message: String
     }
-    private var backgroundFlushError: BackgroundFlushError?
-    private var controls: Task<Void, Never>?
-    private var failedSource = false
-    private var displayWrites: Task<Void, Never>?
-    @Published private var retrying: Int?
+    @ObservationIgnored private var backgroundFlushError: BackgroundFlushError?
+    @ObservationIgnored private var controls: Task<Void, Never>?
+    @ObservationIgnored private var failedSource = false
+    @ObservationIgnored private var displayWrites: Task<Void, Never>?
+    private var retrying: Int?
 
     init(enabled: Bool? = nil, store: LiveCaptionStore = LiveCaptionStore(), translator: CaptionTranslate? = nil, makeSession: SessionFactory? = nil) {
         self.enabled = enabled ?? UserDefaults.standard.bool(forKey: "liveCaptionsEnabled")

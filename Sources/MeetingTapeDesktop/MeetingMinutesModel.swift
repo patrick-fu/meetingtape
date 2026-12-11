@@ -1,4 +1,5 @@
-import Combine
+import MeetingTapeCore
+import Observation
 import Foundation
 import MeetingTapeTranscription
 
@@ -18,9 +19,7 @@ struct MinutesRun: Codable, Sendable {
 private struct MinutesRunFiles {
     private let directory: URL
     init() {
-        let library = ProcessInfo.processInfo.environment["MEETINGTAPE_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape")
-        directory = library.appendingPathComponent("MeetingMinutesRuns")
+        directory = AppStoragePaths.defaultLibraryDirectory().appendingPathComponent("MeetingMinutesRuns")
     }
     func load(_ sessionID: String) throws -> MinutesRun? {
         let file = try path(sessionID)
@@ -42,30 +41,29 @@ private struct MinutesRunFiles {
     }
 }
 
-@MainActor
-final class MeetingMinutesModel: ObservableObject {
-    @Published private(set) var revision = 0
-    @Published private(set) var busySessionIDs: Set<String> = []
-    @Published private(set) var errors: [String: String] = [:]
-    let store = MeetingMinutesStore()
-    let terms = ConfirmedTermStore()
-    private let runs = MinutesRunFiles()
-    var onBusyChange: (() -> Void)?
-    private var lastReportedBusy: Bool?
-    private var jobs: [String: Task<MeetingMinutesVersion, any Error>] = [:] { didSet { notifyBusyIfChanged() } }
-    private var subscription: AnyCancellable?
-    private var considered: Set<String> = []
-    private var persistenceFailures: Set<String> = []
-    private var committingSessions: Set<String> = []
-    private let captions: LiveCaptionModel
-    private var preparations: [String: Task<Void, Never>] = [:] { didSet { notifyBusyIfChanged() } }
-    private(set) var acceptingAutomatic = true
-    var onRecordingCompleted: ((String, Bool) -> Void)?
-    private var preserving = false
+@Observable @MainActor
+final class MeetingMinutesModel {
+    private(set) var revision = 0
+    private(set) var busySessionIDs: Set<String> = []
+    private(set) var errors: [String: String] = [:]
+    @ObservationIgnored let store = MeetingMinutesStore()
+    @ObservationIgnored let terms = ConfirmedTermStore()
+    @ObservationIgnored private let runs = MinutesRunFiles()
+    @ObservationIgnored var onBusyChange: (() -> Void)?
+    @ObservationIgnored private var lastReportedBusy: Bool?
+    @ObservationIgnored private var jobs: [String: Task<MeetingMinutesVersion, any Error>] = [:] { didSet { notifyBusyIfChanged() } }
+    @ObservationIgnored private var considered: Set<String> = []
+    @ObservationIgnored private var persistenceFailures: Set<String> = []
+    @ObservationIgnored private var committingSessions: Set<String> = []
+    @ObservationIgnored private let captions: LiveCaptionModel
+    @ObservationIgnored private var preparations: [String: Task<Void, Never>] = [:] { didSet { notifyBusyIfChanged() } }
+    @ObservationIgnored private(set) var acceptingAutomatic = true
+    @ObservationIgnored var onRecordingCompleted: ((String, Bool) -> Void)?
+    @ObservationIgnored private var preserving = false
 
     init(transcription: TranscriptionModel, captions: LiveCaptionModel) {
         self.captions = captions
-        subscription = transcription.$tasks.sink { [weak self] tasks in self?.considerAutomatic(tasks) }
+        transcription.onTasksChange = { [weak self] tasks in self?.considerAutomatic(tasks) }
     }
 
     var busy: Bool { !jobs.isEmpty || !preparations.isEmpty }

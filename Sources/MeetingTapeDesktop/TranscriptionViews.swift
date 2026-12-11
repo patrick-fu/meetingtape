@@ -2,23 +2,40 @@ import SwiftUI
 import MeetingTapeTranscription
 
 struct TranscriptSection: View {
-    @EnvironmentObject private var transcription: TranscriptionModel
+    @Environment(TranscriptionModel.self) private var transcription
     let item: RecordingItem
+    var detail: DetailSessionEntry
     let recordingActive: Bool
     let playbackDisabled: Bool
     let onPlaySegment: (Double) -> Void
-    @State private var selected: [TranscriptModel] = []
-    @State private var initializedSelection = false
-    @State private var reading: TranscriptModel?
-    @State private var expanded: Set<Int> = []
+
+    private var selected: [TranscriptModel] {
+        get { detail.selectedTranscribeModels ?? (transcription.inventory?.settings.models ?? [.qwen]) }
+        nonmutating set { detail.selectedTranscribeModels = newValue }
+    }
+    private var reading: TranscriptModel? {
+        get { detail.readingModel }
+        nonmutating set { detail.readingModel = newValue }
+    }
+    private var expanded: Set<Int> {
+        get { detail.expandedSegmentIDs }
+        nonmutating set { detail.expandedSegmentIDs = newValue }
+    }
 
     var body: some View {
-        let task = transcription.task(for: item.url.path)
-        let activeRun = task.flatMap { Self.activeRun(in: $0, reading: reading) }
-        let results = task.flatMap { transcription.results[$0.id] } ?? [:]
-        let result = results[activeRun?.model ?? reading ?? task?.primaryModel ?? .qwen]
+        let task = transcription.task(for: item.url.path, sessionID: item.snapshot.sessionID)
+        let taskSwitched = detail.lastTranscriptTaskID != task?.id
+        let effectiveReading = taskSwitched ? nil : reading
+        let effectiveExpanded = taskSwitched ? [] : expanded
+        let activeRun = task.flatMap { Self.activeRun(in: $0, reading: effectiveReading) }
+        let slot = task.map { transcription.slot(for: $0.id) }
+        let results = slot?.results ?? [:]
+        let activeModel = activeRun?.model ?? effectiveReading ?? task?.primaryModel ?? .qwen
+        let result = results[activeModel]
+        let activeSelection = selected
+        let comparisonTaskKey = "\(task?.id ?? "")-\(activeModel.rawValue)-\(slot?.version ?? 0)"
 
-        LazyVStack(alignment: .leading, spacing: 15) {
+        Group {
             HStack {
                 Text("语音转写").font(.system(size: 17, weight: .semibold))
                 Spacer()
@@ -27,21 +44,28 @@ struct TranscriptSection: View {
             }
             HStack(spacing: 15) {
                 ForEach(TranscriptModel.allCases) { family in
-                    Toggle(family.name, isOn: Binding(get: { selected.contains(family) }, set: { value in
-                        if value { selected.append(family) } else { selected.removeAll { $0 == family } }
+                    Toggle(family.name, isOn: Binding(get: { activeSelection.contains(family) }, set: { value in
+                        var updated = activeSelection
+                        if value {
+                            if !updated.contains(family) { updated.append(family) }
+                        } else {
+                            updated.removeAll { $0 == family }
+                        }
+                        selected = updated
                     })).toggleStyle(.checkbox).font(.system(size: 11))
                 }
                 Spacer(minLength: 0)
-                Button(task == nil ? "转写" : "重新转写") { transcription.start(item, models: selected) }
-                    .disabled(selected.isEmpty || (transcription.busy || transcription.updating) || recordingActive || !item.exists || task?.finished == false)
+                Button(task == nil ? "转写" : "重新转写") { transcription.start(item, models: activeSelection) }
+                    .disabled(activeSelection.isEmpty || (transcription.busy || transcription.updating) || recordingActive || !item.exists || task?.finished == false)
             }
-            if selected.contains(.doubao) { Text("本次会上传录音至豆包，使用你的账户计费。") .font(.system(size: 11)).foregroundStyle(.secondary) }
+            if activeSelection.contains(.doubao) { Text("本次会上传录音至豆包，使用你的账户计费。") .font(.system(size: 11)).foregroundStyle(.secondary) }
             if let message = transcription.message { Text(message).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled) }
             if let task {
                 HStack(spacing: 10) {
                     ForEach(task.runs) { run in
                         Button {
-                            reading = run.model; expanded = []
+                            reading = run.model
+                            expanded = []
                         } label: {
                             HStack(spacing: 5) {
                                 Text(run.model.name)
@@ -75,7 +99,7 @@ struct TranscriptSection: View {
                         let comparison = transcription.comparison(for: task.id, activeModel: result.model)
                         let showSource = task.recognitionMode == .separate
                         ForEach(result.segments) { segment in
-                            let isExpanded = expanded.contains(segment.id)
+                            let isExpanded = effectiveExpanded.contains(segment.id)
                             TranscriptSegmentRow(
                                 segment: segment,
                                 showSource: showSource,
@@ -91,13 +115,22 @@ struct TranscriptSection: View {
                 } else if task.finished { Text("正文缺失或不可读取，执行记录已保留。") .font(.system(size: 12)).foregroundStyle(.orange) }
             }
         }
-        .onAppear {
-            guard !initializedSelection else { return }
-            initializedSelection = true
-            selected = transcription.inventory?.settings.models ?? [.qwen]
+        .task(id: comparisonTaskKey) {
+            if detail.lastTranscriptTaskID != task?.id {
+                detail.lastTranscriptTaskID = task?.id
+                detail.readingModel = nil
+                detail.expandedSegmentIDs = []
+            }
+            guard let task, results[activeModel] != nil else { return }
+            await transcription.prepareComparison(for: task.id, activeModel: activeModel)
         }
-        .onChange(of: transcription.inventory?.settings.models) { _, models in if task == nil, let models { selected = models } }
-        .onChange(of: task?.id) { _, _ in reading = nil; expanded = [] }
+        .onChange(of: task?.id) { _, newID in
+            if detail.lastTranscriptTaskID != newID {
+                detail.lastTranscriptTaskID = newID
+                detail.readingModel = nil
+                detail.expandedSegmentIDs = []
+            }
+        }
     }
 
     private func toggleSegment(_ id: Int) {
@@ -148,8 +181,6 @@ private struct TranscriptSegmentRow: View, Equatable {
     let onToggle: (Int) -> Void
     let onPlay: (Double) -> Void
 
-    // `onToggle` mutates `@State` storage and `onPlay` routes through the shared `AppModel`;
-    // `RecordingDetail` resets view identity via `.id(item.id)` when switching recordings.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.segment == rhs.segment
             && lhs.showSource == rhs.showSource

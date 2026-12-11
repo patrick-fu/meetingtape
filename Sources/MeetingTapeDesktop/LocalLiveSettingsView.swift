@@ -3,7 +3,7 @@ import SwiftUI
 
 struct LocalLiveSettingsView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var captions: LiveCaptionModel
+    var captions: LiveCaptionModel
     @State private var status: LocalLiveStatus?
     @State private var message: String?
 

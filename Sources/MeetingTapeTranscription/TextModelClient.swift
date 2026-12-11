@@ -1,3 +1,4 @@
+import MeetingTapeCore
 import CryptoKit
 import Foundation
 import Security
@@ -37,9 +38,7 @@ public struct TextModelSettings: Codable, Sendable, Equatable {
 public struct TextModelConfiguration: Sendable {
     private let directory: URL
     public init(directory: URL? = nil) {
-        let library = ProcessInfo.processInfo.environment["MEETINGTAPE_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape")
-        self.directory = directory ?? library.appendingPathComponent("TextModels")
+        self.directory = directory ?? AppStoragePaths.defaultLibraryDirectory().appendingPathComponent("TextModels")
     }
     public func load() throws -> TextModelSettings {
         let file = directory.appendingPathComponent("settings.json")
