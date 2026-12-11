@@ -1,3 +1,4 @@
+import Observation
 import AppKit
 import AVFoundation
 import SwiftUI
@@ -10,12 +11,12 @@ private enum OnboardingStep: Int, CaseIterable {
     }
 }
 
-@MainActor
-final class OnboardingPlayback: ObservableObject {
-    @Published private(set) var playing = false
-    @Published private(set) var error: String?
-    private var player: AVAudioPlayer?
-    private var completion: Task<Void, Never>?
+@Observable @MainActor
+final class OnboardingPlayback {
+    private(set) var playing = false
+    private(set) var error: String?
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var completion: Task<Void, Never>?
 
     func toggle() {
         completion?.cancel()
@@ -45,8 +46,8 @@ final class OnboardingPlayback: ObservableObject {
 }
 
 struct OnboardingView: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject private var playback: OnboardingPlayback
+    var model: AppModel
+    private var playback: OnboardingPlayback
     var updater: AppUpdater
     @State private var step = OnboardingStep.introduction
     @State private var microphone = AVCaptureDevice.authorizationStatus(for: .audio)

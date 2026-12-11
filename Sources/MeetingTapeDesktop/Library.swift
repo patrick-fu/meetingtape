@@ -1,3 +1,4 @@
+import Observation
 import AVFoundation
 import Foundation
 import MeetingTapeCore
@@ -7,15 +8,16 @@ enum ISO8601Timestamp {
     private nonisolated(unsafe) static let formatter = ISO8601DateFormatter()
 
     static func date(from value: String) -> Date? {
+        if let parsed = try? Date(value, strategy: .iso8601) {
+            return parsed
+        }
         lock.lock()
         defer { lock.unlock() }
         return formatter.date(from: value)
     }
 
     static func string(from date: Date) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return formatter.string(from: date)
+        date.formatted(.iso8601)
     }
 }
 
@@ -95,8 +97,7 @@ actor LibraryFiles {
     let directory: URL
 
     init(directory: URL? = nil) {
-        self.directory = directory ?? ProcessInfo.processInfo.environment["MEETINGTAPE_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape")
+        self.directory = directory ?? AppStoragePaths.defaultLibraryDirectory()
     }
 
     func load() throws -> [RecordingItem] {
@@ -139,4 +140,81 @@ func recordingTime(_ seconds: Double) -> String {
 func meterHeight(_ level: Double) -> Double {
     guard level > 0, level.isFinite else { return 0.04 }
     return max(0.04, min(1, (20 * log10(level) + 58) / 58))
+}
+
+
+@Observable @MainActor
+final class LibraryStore {
+    var records: [RecordingItem] = [] { didSet { rebuildVisibleRecords() } }
+    var selectedID: String?
+    var query = "" { didSet { if query != oldValue { rebuildVisibleRecords() } } }
+    var filter = "all" { didSet { if filter != oldValue { rebuildVisibleRecords() } } }
+    var readOnly = false
+    private(set) var cachedVisibleRecords: [RecordingItem] = []
+
+    @ObservationIgnored private var validFrom: Date = .distantPast
+    @ObservationIgnored private var validUntil: Date = .distantFuture
+    @ObservationIgnored private var validTimeZone: TimeZone?
+    @ObservationIgnored private nonisolated(unsafe) var dayObserver: NSObjectProtocol?
+
+    init() {
+        dayObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.filter == "today" else { return }
+                self.rebuildVisibleRecords()
+            }
+        }
+    }
+
+    deinit {
+        if let dayObserver {
+            NotificationCenter.default.removeObserver(dayObserver)
+        }
+    }
+
+    var selected: RecordingItem? { records.first { $0.id == selectedID } }
+
+    var visibleRecords: [RecordingItem] {
+        if filter == "today" {
+            let now = Date()
+            let currentTimeZone = Calendar.current.timeZone
+            if validTimeZone != currentTimeZone || now < validFrom || now >= validUntil {
+                rebuildVisibleRecords(now: now)
+            }
+        }
+        return cachedVisibleRecords
+    }
+
+    func appendMissing(_ newItems: [RecordingItem]) {
+        guard !newItems.isEmpty else { return }
+        records.append(contentsOf: newItems)
+    }
+
+    func rebuildVisibleRecords(now: Date = Date()) {
+        if filter == "today" {
+            let calendar = Calendar.current
+            let startOfDay = calendar.startOfDay(for: now)
+            let nextDay = calendar.date(byAdding: .day, value: 1, to: startOfDay).map { calendar.startOfDay(for: $0) }
+                ?? startOfDay.addingTimeInterval(86_400)
+            validFrom = startOfDay
+            validUntil = nextDay
+            validTimeZone = calendar.timeZone
+            cachedVisibleRecords = records.filter { record in
+                record.date >= startOfDay && record.date < nextDay
+                    && (query.isEmpty || record.title.localizedCaseInsensitiveContains(query))
+            }.sorted { $0.date > $1.date }
+        } else {
+            validFrom = .distantPast
+            validUntil = .distantFuture
+            validTimeZone = nil
+            cachedVisibleRecords = records.filter { record in
+                (filter != "starred" || record.starred)
+                    && (query.isEmpty || record.title.localizedCaseInsensitiveContains(query))
+            }.sorted { $0.date > $1.date }
+        }
+    }
 }

@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
 import Darwin
-import Combine
+import Observation
 import MeetingTapeCore
 import MeetingTapeTranscription
 
@@ -151,43 +151,79 @@ enum RecoveryConcurrencyPolicy: Equatable, Sendable {
     case yieldDuringActiveRecording
 }
 
-@MainActor
-final class PlaybackState: ObservableObject {
-    @Published var waveform = Waveform()
-    @Published var playing = false
-    @Published var seconds = 0.0
-    @Published var duration = 0.0
+@Observable @MainActor
+final class PlaybackState {
+    var waveform = Waveform()
+    var playing = false
+    var seconds = 0.0
+    var duration = 0.0
 }
 
-@MainActor
-final class AppModel: ObservableObject {
-    @Published var records: [RecordingItem] = [] { didSet { rebuildVisibleRecords() } }
-    @Published var selectedID: String?
-    @Published var query = "" { didSet { if query != oldValue { rebuildVisibleRecords() } } }
-    @Published var filter = "all" { didSet { if filter != oldValue { rebuildVisibleRecords() } } }
-    @Published var snapshot: SessionSnapshot? { didSet { notifyUpdateBusyIfChanged() } }
-    @Published var operation: String? { didSet { notifyUpdateBusyIfChanged() } }
-    @Published private(set) var pendingRecoveries: [PendingRecovery] = [] {
+private final class PlaybackAudioDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    var onFinish: (@MainActor (ObjectIdentifier) -> Void)?
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let callback = onFinish
+        let playerID = ObjectIdentifier(player)
+        Task { @MainActor in callback?(playerID) }
+    }
+}
+
+@Observable @MainActor
+final class AppModel {
+    let library = LibraryStore()
+    let playback = PlaybackState()
+    let detailState = DetailSessionStore()
+
+    var records: [RecordingItem] {
+        get { library.records }
+        set { library.records = newValue }
+    }
+    var selectedID: String? {
+        get { library.selectedID }
+        set { library.selectedID = newValue }
+    }
+    var query: String {
+        get { library.query }
+        set { library.query = newValue }
+    }
+    var filter: String {
+        get { library.filter }
+        set { library.filter = newValue }
+    }
+    var libraryReadOnly: Bool {
+        get { library.readOnly }
+        set { library.readOnly = newValue }
+    }
+
+    var snapshot: SessionSnapshot? {
+        didSet {
+            let nextActive = snapshot.map { Self.isLiveState($0.state) } ?? false
+            if isRecordingActive != nextActive { isRecordingActive = nextActive }
+            notifyUpdateBusyIfChanged()
+        }
+    }
+    private(set) var isRecordingActive = false
+    var operation: String? { didSet { notifyUpdateBusyIfChanged() } }
+    private(set) var pendingRecoveries: [PendingRecovery] = [] {
         didSet { notifyUpdateBusyIfChanged(); onChange?() }
     }
-    @Published private(set) var interruptedAlert: InterruptedSessionAlert? {
+    private(set) var interruptedAlert: InterruptedSessionAlert? {
         didSet { onChange?() }
     }
-    @Published var activeTitle = "新录音" {
+    var activeTitle = "新录音" {
         didSet {
             guard active, let sessionID = snapshot?.sessionID else { return }
             rememberSessionTitle(activeTitle, for: sessionID)
         }
     }
-    @Published var panelExpanded = false
-    @Published var panelPinned: Bool {
+    var panelExpanded = false
+    var panelPinned: Bool {
         didSet { defaults.set(panelPinned, forKey: "recordingPanelPinned"); onChange?() }
     }
-    @Published var errorMessage: String?
-    @Published var savedMessage: String?
-    @Published private(set) var libraryReadOnly = false
-    @Published var liveLevels = Array(repeating: 0.04, count: 36)
-    let playback = PlaybackState()
+    var errorMessage: String?
+    var savedMessage: String?
+    var liveLevels = Array(repeating: 0.04, count: 36)
     var waveform: Waveform {
         get { playback.waveform }
         set { playback.waveform = newValue }
@@ -205,55 +241,52 @@ final class AppModel: ObservableObject {
         set { playback.duration = newValue }
     }
     var isPlaybackTimerActive: Bool { playbackTask != nil }
-    @Published var outputDirectory: String
-    @Published var keepRaw: Bool
-    @Published var showingOnboarding = false
-    @Published var installingUpdate = false { didSet { onChange?() } }
-    private(set) var recordingStatusLoaded = false { didSet { notifyUpdateBusyIfChanged() } }
-    var onChange: (() -> Void)?
-    var onUpdateBusyChange: (() -> Void)?
-    var onOpenLibrary: (() -> Void)?
-    var onShowRecordingPanel: (() -> Void)?
-    var onOpenSettings: (() -> Void)?
-    var onOpenMinutesSettings: (() -> Void)?
-    @Published var settingsSection = SettingsSection.models
-    private let runRecordingCommand: @Sendable ([String]) async throws -> SessionSnapshot?
-    private let discoverRecoveries: @Sendable ([String]) async -> [RecoveryDirectoryEntry]
-    private let inspectRecovery: @Sendable (String, SessionSnapshot) async -> Result<RecoveryInspection?, Error>
+    var outputDirectory: String
+    var keepRaw: Bool
+    var showingOnboarding = false
+    var installingUpdate = false { didSet { onChange?() } }
+    @ObservationIgnored private(set) var recordingStatusLoaded = false { didSet { notifyUpdateBusyIfChanged() } }
+    @ObservationIgnored var onChange: (() -> Void)?
+    @ObservationIgnored var onUpdateBusyChange: (() -> Void)?
+    @ObservationIgnored var onOpenLibrary: (() -> Void)?
+    @ObservationIgnored var onShowRecordingPanel: (() -> Void)?
+    @ObservationIgnored var onOpenSettings: (() -> Void)?
+    @ObservationIgnored var onOpenMinutesSettings: (() -> Void)?
+    var settingsSection = SettingsSection.models
+    @ObservationIgnored private let runRecordingCommand: @Sendable ([String]) async throws -> SessionSnapshot?
+    @ObservationIgnored private let discoverRecoveries: @Sendable ([String]) async -> [RecoveryDirectoryEntry]
+    @ObservationIgnored private let inspectRecovery: @Sendable (String, SessionSnapshot) async -> Result<RecoveryInspection?, Error>
     let transcription: TranscriptionModel
-    lazy var minutes = MeetingMinutesModel(transcription: transcription, captions: liveCaptions)
-    lazy var settingsPreferences = SettingsPreferences(transcription: transcription)
+    @ObservationIgnored lazy var minutes = MeetingMinutesModel(transcription: transcription, captions: liveCaptions)
+    @ObservationIgnored lazy var settingsPreferences = SettingsPreferences(transcription: transcription)
     let onboardingPlayback = OnboardingPlayback()
     let liveCaptions: LiveCaptionModel
-    private let files: LibraryFiles
-    private let defaults: UserDefaults
-    private let hostWatchEnvironment: [String: String]
-    private let activePollInterval: Duration
-    private let idleFallbackInterval: Duration
-    let recoveryConcurrencyPolicy: RecoveryConcurrencyPolicy
-    private var saveTask: Task<Void, Never>?
-    private var recoveryWorkerTask: Task<Void, Never>?
-    private var waveformTask: Task<Void, Never>?
-    private var activePollTask: Task<Void, Never>?
-    private var idleFallbackTask: Task<Void, Never>?
-    private var watcherDebounceTask: Task<Void, Never>?
-    private var directoryWatchers: [DirectoryWatcher] = []
-    private var busyObserversBound = false
-    private var lastReportedUpdateBusy: Bool?
-    private var monitoringStarted = false
-    private var shuttingDown = false
-    private var player: AVAudioPlayer?
-    private var playbackTask: Task<Void, Never>?
-    private var polling = false
-    private var revision = 0
-    private var libraryLoaded = false
-    private var onboardingReviewed = false
-    private var cachedVisibleRecords: [RecordingItem] = []
-    private var cachedVisibleRecordsValidFrom: Date = .distantPast
-    private var cachedVisibleRecordsValidUntil: Date = .distantFuture
-    private var cachedVisibleRecordsTimeZone: TimeZone?
-    private var notifiedCompletedSessionIDs: Set<String> = []
-    private(set) var pollCount = 0
+    @ObservationIgnored private let files: LibraryFiles
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let hostWatchEnvironment: [String: String]
+    @ObservationIgnored private let activePollInterval: Duration
+    @ObservationIgnored private let idleFallbackInterval: Duration
+    @ObservationIgnored let recoveryConcurrencyPolicy: RecoveryConcurrencyPolicy
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var recoveryWorkerTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var waveformTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var activePollTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var idleFallbackTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var watcherDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var directoryWatchers: [DirectoryWatcher] = []
+    @ObservationIgnored private var busyObserversBound = false
+    @ObservationIgnored private var lastReportedUpdateBusy: Bool?
+    @ObservationIgnored private var monitoringStarted = false
+    @ObservationIgnored private var shuttingDown = false
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var playbackDelegate: PlaybackAudioDelegate?
+    @ObservationIgnored private nonisolated(unsafe) var playbackTask: Task<Void, Never>?
+    @ObservationIgnored private var polling = false
+    @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var libraryLoaded = false
+    @ObservationIgnored private var onboardingReviewed = false
+    @ObservationIgnored private var notifiedCompletedSessionIDs: Set<String> = []
+    @ObservationIgnored private(set) var pollCount = 0
 
     init(liveCaptions: LiveCaptionModel = LiveCaptionModel(), files: LibraryFiles = LibraryFiles(),
          defaults: UserDefaults = .standard,
@@ -350,42 +383,11 @@ final class AppModel: ObservableObject {
     }
 
     var canStop: Bool { active && operation == nil && snapshot?.state != .finalizing && snapshot?.state != .stopping }
-    var selected: RecordingItem? { records.first { $0.id == selectedID } }
-    var visibleRecords: [RecordingItem] {
-        if filter == "today" {
-            let now = Date()
-            let currentTimeZone = Calendar.current.timeZone
-            if cachedVisibleRecordsTimeZone != currentTimeZone
-                || now < cachedVisibleRecordsValidFrom
-                || now >= cachedVisibleRecordsValidUntil {
-                rebuildVisibleRecords(now: now)
-            }
-        }
-        return cachedVisibleRecords
-    }
+    var selected: RecordingItem? { library.selected }
+    var visibleRecords: [RecordingItem] { library.visibleRecords }
 
-    private func rebuildVisibleRecords(now: Date = Date()) {
-        if filter == "today" {
-            let calendar = Calendar.current
-            let startOfDay = calendar.startOfDay(for: now)
-            let nextDay = calendar.date(byAdding: .day, value: 1, to: startOfDay).map { calendar.startOfDay(for: $0) }
-                ?? startOfDay.addingTimeInterval(86_400)
-            cachedVisibleRecordsValidFrom = startOfDay
-            cachedVisibleRecordsValidUntil = nextDay
-            cachedVisibleRecordsTimeZone = calendar.timeZone
-            cachedVisibleRecords = records.filter { record in
-                record.date >= startOfDay && record.date < nextDay
-                    && (query.isEmpty || record.title.localizedCaseInsensitiveContains(query))
-            }.sorted { $0.date > $1.date }
-        } else {
-            cachedVisibleRecordsValidFrom = .distantPast
-            cachedVisibleRecordsValidUntil = .distantFuture
-            cachedVisibleRecordsTimeZone = nil
-            cachedVisibleRecords = records.filter { record in
-                (filter != "starred" || record.starred)
-                    && (query.isEmpty || record.title.localizedCaseInsensitiveContains(query))
-            }.sorted { $0.date > $1.date }
-        }
+    func flushPersistence() async {
+        await saveTask?.value
     }
     var statusText: String {
         if let operation { return operation }
@@ -550,9 +552,14 @@ final class AppModel: ObservableObject {
         let directories = allRecordingDirectories()
         do {
             let snapshots = try await files.discover(in: directories)
-            for value in snapshots where !records.contains(where: { $0.id == value.outputPath }) {
-                records.append(RecordingItem(snapshot: value, title: defaultTitle(for: value)))
+            let existingIDs = Set(records.map(\.id))
+            var discovered: [RecordingItem] = []
+            var seenIDs = existingIDs
+            for value in snapshots {
+                guard let path = value.outputPath, seenIDs.insert(path).inserted else { continue }
+                discovered.append(RecordingItem(snapshot: value, title: defaultTitle(for: value)))
             }
+            library.appendMissing(discovered)
             if let alert = interruptedAlert, alert.disposition == .checking,
                records.contains(where: { $0.snapshot.sessionID == alert.sessionID }) {
                 resolveCheckingInterruptedAlert(for: alert.sessionID)
@@ -1661,9 +1668,30 @@ final class AppModel: ObservableObject {
 
     func setKeepRaw(_ value: Bool) { keepRaw = value; defaults.set(value, forKey: "keepRaw") }
 
+    private func ensurePlayer(for url: URL) throws -> AVAudioPlayer {
+        if let player { return player }
+        let created = try AVAudioPlayer(contentsOf: url)
+        let delegate = PlaybackAudioDelegate()
+        delegate.onFinish = { [weak self] finishedID in
+            guard let self, self.player.map(ObjectIdentifier.init) == finishedID else { return }
+            self.playbackTask?.cancel()
+            self.playbackTask = nil
+            let current = self.player?.currentTime ?? 0
+            if self.playbackSeconds != current { self.playbackSeconds = current }
+            if self.playing { self.playing = false }
+        }
+        created.delegate = delegate
+        playbackDelegate = delegate
+        player = created
+        playbackDuration = created.duration
+        return created
+    }
+
     func togglePlayback() {
         if playing {
             player?.pause()
+            let current = player?.currentTime ?? playbackSeconds
+            if playbackSeconds != current { playbackSeconds = current }
             playbackTask?.cancel()
             playbackTask = nil
             playing = false
@@ -1671,8 +1699,8 @@ final class AppModel: ObservableObject {
         }
         guard let item = selected, item.exists, !active, operation == nil else { return }
         do {
-            if player == nil { player = try AVAudioPlayer(contentsOf: item.url); playbackDuration = player?.duration ?? 0 }
-            guard player?.play() == true else { throw DesktopFailure(message: "无法播放这段录音。") }
+            let activePlayer = try ensurePlayer(for: item.url)
+            guard activePlayer.play() else { throw DesktopFailure(message: "无法播放这段录音。") }
             playing = true
             playbackTask?.cancel()
             playbackTask = Task { [weak self] in
@@ -1708,7 +1736,7 @@ final class AppModel: ObservableObject {
     func locateSegment(_ value: Double) {
         guard let item = selected, item.exists, !active, operation == nil else { return }
         do {
-            if player == nil { player = try AVAudioPlayer(contentsOf: item.url); playbackDuration = player?.duration ?? 0 }
+            _ = try ensurePlayer(for: item.url)
             player?.pause()
             playbackTask?.cancel()
             playbackTask = nil
@@ -1719,7 +1747,7 @@ final class AppModel: ObservableObject {
 
     private func stopPlayback() {
         playbackTask?.cancel(); playbackTask = nil
-        player?.stop(); player = nil
+        player?.delegate = nil; player?.stop(); player = nil; playbackDelegate = nil
         if playing { playing = false }
         if playbackSeconds != 0 { playbackSeconds = 0 }
         if playbackDuration != 0 { playbackDuration = 0 }

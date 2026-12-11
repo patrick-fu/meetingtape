@@ -14,8 +14,6 @@ struct ConfirmedTermsView: View {
     @State private var editor: TermDraft?
     @State private var message: String?
     @State private var mutating = false
-    @State private var hasLoadedSession = false
-    @State private var loadedSessionID: String?
     private let store = ConfirmedTermStore()
 
     private var visible: [TermEntry] {
@@ -72,10 +70,10 @@ struct ConfirmedTermsView: View {
             }
         }
         .task(id: sessionID) {
-            guard !hasLoadedSession || loadedSessionID != sessionID else { return }
-            hasLoadedSession = true
-            loadedSessionID = sessionID
-            entries = []; conflicts = []; effective = []; ignored = []; message = nil; editor = nil
+            reload()
+        }
+        .onChange(of: sessionID) { _, _ in
+            entries = []; conflicts = []; effective = []; ignored = []; message = nil; editor = nil; query = ""
             reload()
         }
         .onChange(of: candidates) { _, _ in reload() }

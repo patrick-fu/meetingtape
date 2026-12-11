@@ -2,7 +2,7 @@ import SwiftUI
 import MeetingTapeTranscription
 
 struct LibraryView: View {
-    @ObservedObject var model: AppModel
+    @Bindable var model: AppModel
     var updater: AppUpdater
 
     var body: some View {
@@ -50,7 +50,7 @@ struct LibraryView: View {
             }.background(Color(nsColor: .textBackgroundColor))
         }
         .frame(minWidth: 800, minHeight: 540)
-        .environmentObject(model.transcription)
+        .environment(model.transcription)
     }
 
     private var toolbar: some View {
@@ -257,8 +257,8 @@ struct LibraryView: View {
 }
 
 private struct RecordingDetail: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject private var captions: LiveCaptionModel
+    var model: AppModel
+    private var captions: LiveCaptionModel
     let item: RecordingItem
     @State private var editedTitle = ""
     @State private var liveArchive: LiveCaptionArchive?
@@ -280,21 +280,34 @@ private struct RecordingDetail: View {
                     Spacer()
                     Button { model.toggleStar(item.id) } label: { Image(systemName: item.starred ? "star.fill" : "star").foregroundStyle(item.starred ? .orange.opacity(0.75) : .secondary).frame(width: 30, height: 30) }.buttonStyle(.plain).disabled(model.libraryReadOnly).accessibilityLabel(item.starred ? "取消标记" : "标记录音")
                 }
+                let detail = model.detailState.entry(for: item.id)
+                let playbackBusy = model.isRecordingActive || model.operation != nil
                 WaveformPanelView(
                     playback: model.playback,
                     item: item,
-                    playbackDisabled: !item.exists || model.active || model.operation != nil,
+                    playbackDisabled: !item.exists || playbackBusy,
                     onTogglePlayback: { model.togglePlayback() },
                     onSeek: { model.seek($0) }
                 )
-                MeetingMinutesView(model: model, item: item)
-                if let liveArchive { LiveCaptionArchiveView(model: model, item: item, archive: liveArchive) }
+                MeetingMinutesView(model: model, item: item, detail: detail)
+                if let liveArchive {
+                    LiveCaptionArchiveView(
+                        captions: captions,
+                        detail: detail,
+                        item: item,
+                        archive: liveArchive,
+                        recordingActive: model.isRecordingActive,
+                        playbackDisabled: playbackBusy,
+                        onPlaySegment: { model.playSegment($0) }
+                    )
+                }
                 if let liveArchive { CaptionStatisticsView(archive: liveArchive) }
                 if let liveArchiveError { Text(liveArchiveError).font(.system(size: 11)).foregroundStyle(.orange) }
                 TranscriptSection(
                     item: item,
-                    recordingActive: model.active,
-                    playbackDisabled: model.active || model.operation != nil,
+                    detail: detail,
+                    recordingActive: model.isRecordingActive,
+                    playbackDisabled: playbackBusy,
                     onPlaySegment: { model.playSegment($0) }
                 )
                 HStack(alignment: .top, spacing: 35) {
@@ -343,7 +356,7 @@ private struct RecordingDetail: View {
 }
 
 private struct WaveformPanelView: View {
-    @ObservedObject var playback: PlaybackState
+    var playback: PlaybackState
     let item: RecordingItem
     let playbackDisabled: Bool
     let onTogglePlayback: () -> Void

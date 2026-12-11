@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import MeetingTapeTranscription
 import SwiftUI
 
@@ -24,30 +24,34 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
-@MainActor
-final class SettingsPreferences: ObservableObject {
-    @Published var draft = TranscriptionSettings()
-    @Published private(set) var loaded = false
-    @Published var dirty = false
-    @Published var multipleModels = false
-    private var inventorySubscription: AnyCancellable?
+@Observable @MainActor
+final class SettingsPreferences {
+    var draft = TranscriptionSettings()
+    private(set) var loaded = false
+    var dirty = false
+    var multipleModels = false
 
     init(transcription: TranscriptionModel) {
-        inventorySubscription = transcription.$inventory.sink { [weak self] inventory in
-            guard let self, let inventory, !dirty else { return }
-            let modelsChanged = !loaded || draft.models != inventory.settings.models
-            draft = inventory.settings; loaded = true
-            if modelsChanged { multipleModels = draft.models.count > 1 }
+        applyInventory(transcription.inventory)
+        transcription.onInventoryChange = { [weak self] inventory in
+            self?.applyInventory(inventory)
         }
+    }
+
+    private func applyInventory(_ inventory: TranscriptionInventory?) {
+        guard let inventory, !dirty else { return }
+        let modelsChanged = !loaded || draft.models != inventory.settings.models
+        draft = inventory.settings; loaded = true
+        if modelsChanged { multipleModels = draft.models.count > 1 }
     }
 }
 
 struct SettingsView: View {
-    @ObservedObject private var model: AppModel
-    @ObservedObject private var transcription: TranscriptionModel
-    @ObservedObject private var captions: LiveCaptionModel
+    @Bindable private var model: AppModel
+    private var transcription: TranscriptionModel
+    private var captions: LiveCaptionModel
     @ObservedObject private var updater: AppUpdater
-    @ObservedObject private var preferences: SettingsPreferences
+    private var preferences: SettingsPreferences
     @AppStorage("appAppearance") private var appearance = AppAppearance.system
     @AppStorage("exportIncludesVersions") private var exportIncludesVersions = false
     private var section: SettingsSection {
@@ -416,7 +420,7 @@ struct SettingsView: View {
 }
 
 private struct CloudConnectionSettingsView: View {
-    @ObservedObject var model: TranscriptionModel
+    var model: TranscriptionModel
     @Environment(\.dismiss) private var dismiss
     @State private var editing = false
     @State private var legacy = false
@@ -458,7 +462,7 @@ private struct CloudConnectionSettingsView: View {
 }
 
 private struct LocalModelSettingsView: View {
-    @ObservedObject var model: TranscriptionModel
+    var model: TranscriptionModel
     let family: TranscriptModel
     @Environment(\.dismiss) private var dismiss
     @State private var profile = "low-memory"
