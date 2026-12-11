@@ -3,18 +3,22 @@ import MeetingTapeTranscription
 
 struct TranscriptSection: View {
     @EnvironmentObject private var transcription: TranscriptionModel
-    @ObservedObject var model: AppModel
     let item: RecordingItem
+    let recordingActive: Bool
+    let playbackDisabled: Bool
+    let onPlaySegment: (Double) -> Void
     @State private var selected: [TranscriptModel] = []
+    @State private var initializedSelection = false
     @State private var reading: TranscriptModel?
     @State private var expanded: Set<Int> = []
-    private var task: TranscriptionTask? { transcription.task(for: item.url.path) }
-    private var activeRun: TranscriptRun? { task.flatMap { Self.activeRun(in: $0, reading: reading) } }
-    private var results: [TranscriptModel: TranscriptResult] { task.flatMap { transcription.results[$0.id] } ?? [:] }
-    private var result: TranscriptResult? { results[activeRun?.model ?? reading ?? task?.primaryModel ?? .qwen] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        let task = transcription.task(for: item.url.path)
+        let activeRun = task.flatMap { Self.activeRun(in: $0, reading: reading) }
+        let results = task.flatMap { transcription.results[$0.id] } ?? [:]
+        let result = results[activeRun?.model ?? reading ?? task?.primaryModel ?? .qwen]
+
+        LazyVStack(alignment: .leading, spacing: 15) {
             HStack {
                 Text("语音转写").font(.system(size: 17, weight: .semibold))
                 Spacer()
@@ -29,7 +33,7 @@ struct TranscriptSection: View {
                 }
                 Spacer(minLength: 0)
                 Button(task == nil ? "转写" : "重新转写") { transcription.start(item, models: selected) }
-                    .disabled(selected.isEmpty || (transcription.busy || transcription.updating) || model.active || !item.exists || task?.finished == false)
+                    .disabled(selected.isEmpty || (transcription.busy || transcription.updating) || recordingActive || !item.exists || task?.finished == false)
             }
             if selected.contains(.doubao) { Text("本次会上传录音至豆包，使用你的账户计费。") .font(.system(size: 11)).foregroundStyle(.secondary) }
             if let message = transcription.message { Text(message).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -65,47 +69,53 @@ struct TranscriptSection: View {
                     if !result.unavailableSources.isEmpty {
                         Text(result.unavailableSources.map(\.name).joined(separator: "、") + "正文缺失或不可读取，以下为可读取的部分结果").foregroundStyle(.orange).font(.system(size: 11))
                     } else if result.partial { Text("部分结果，转写尚未完整完成").foregroundStyle(.orange).font(.system(size: 11)) }
-                    if result.segments.isEmpty { Text(result.partial ? "暂无已识别文本" : "未识别到语音").foregroundStyle(.secondary).font(.system(size: 12)) }
-                    ForEach(result.segments) { segment in
-                        VStack(alignment: .leading, spacing: 11) {
-                            Button {
-                                if expanded.contains(segment.id) { expanded.remove(segment.id) } else { expanded.insert(segment.id) }
-                            } label: {
-                                HStack(alignment: .top, spacing: 13) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(recordingTime(segment.start)).monospacedDigit()
-                                        if task.recognitionMode == .separate { Text(segment.source.name).font(.system(size: 9)) }
-                                        if segment.precision == "chunk" { Text("音频块").font(.system(size: 8)) }
-                                    }.font(.system(size: 10)).foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
-                                    Text(segment.text).font(.system(size: 13)).lineSpacing(5).frame(maxWidth: .infinity, alignment: .leading)
-                                    if differs(segment, from: result.model) { Circle().fill(Color.orange.opacity(0.7)).frame(width: 5, height: 5).padding(.top, 6).accessibilityLabel("模型内容有差异") }
-                                    Image(systemName: expanded.contains(segment.id) ? "chevron.up" : "chevron.down").font(.system(size: 9)).foregroundStyle(.tertiary)
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                            if expanded.contains(segment.id) {
-                                VStack(alignment: .leading, spacing: 12) {
-                                    ForEach(task.runs) { run in
-                                        if let other = results[run.model] {
-                                            let matches = TranscriptComparison.matching(segment, in: other)
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(run.model.name).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
-                                                Text(matches.isEmpty ? "该时间范围无对应文本" : matches.map(\.text).joined(separator: " ")).font(.system(size: 12)).textSelection(.enabled)
-                                            }
-                                        }
-                                    }
-                                    Button { model.playSegment(segment.start) } label: { Label("从 \(recordingTime(segment.start)) 回听", systemImage: "play.fill") }
-                                        .font(.system(size: 11)).disabled(model.active || model.operation != nil)
-                                }.padding(13).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 9))
-                            }
-                        }.padding(.vertical, 9)
-                        Divider().opacity(0.45)
+                    if result.segments.isEmpty {
+                        Text(result.partial ? "暂无已识别文本" : "未识别到语音").foregroundStyle(.secondary).font(.system(size: 12))
+                    } else {
+                        let comparison = transcription.comparison(for: task.id, activeModel: result.model)
+                        let showSource = task.recognitionMode == .separate
+                        ForEach(result.segments) { segment in
+                            let isExpanded = expanded.contains(segment.id)
+                            TranscriptSegmentRow(
+                                segment: segment,
+                                showSource: showSource,
+                                differs: comparison.differingIDs.contains(segment.id),
+                                isExpanded: isExpanded,
+                                playbackDisabled: playbackDisabled,
+                                expandedRuns: isExpanded ? Self.expandedRuns(for: segment, task: task, results: results, indexes: comparison.indexes) : [],
+                                onToggle: toggleSegment,
+                                onPlay: onPlaySegment
+                            ).equatable()
+                        }
                     }
                 } else if task.finished { Text("正文缺失或不可读取，执行记录已保留。") .font(.system(size: 12)).foregroundStyle(.orange) }
             }
         }
-        .onAppear { selected = transcription.inventory?.settings.models ?? [.qwen] }
+        .onAppear {
+            guard !initializedSelection else { return }
+            initializedSelection = true
+            selected = transcription.inventory?.settings.models ?? [.qwen]
+        }
         .onChange(of: transcription.inventory?.settings.models) { _, models in if task == nil, let models { selected = models } }
         .onChange(of: task?.id) { _, _ in reading = nil; expanded = [] }
+    }
+
+    private func toggleSegment(_ id: Int) {
+        if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
+    }
+
+    private static func expandedRuns(
+        for segment: TranscriptSegment,
+        task: TranscriptionTask,
+        results: [TranscriptModel: TranscriptResult],
+        indexes: [TranscriptModel: TranscriptComparison.Index]
+    ) -> [TranscriptSegmentRow.ExpandedRun] {
+        task.runs.compactMap { run in
+            guard let other = results[run.model] else { return nil }
+            let matches = indexes[run.model]?.matching(segment) ?? TranscriptComparison.matching(segment, in: other)
+            let text = matches.isEmpty ? "该时间范围无对应文本" : matches.map(\.text).joined(separator: " ")
+            return TranscriptSegmentRow.ExpandedRun(model: run.model, text: text)
+        }
     }
 
     nonisolated static func activeRun(in task: TranscriptionTask, reading: TranscriptModel?) -> TranscriptRun? {
@@ -120,8 +130,66 @@ struct TranscriptSection: View {
         default: "正在转写"
         }
     }
+}
 
-    private func differs(_ segment: TranscriptSegment, from source: TranscriptModel) -> Bool {
-        results.contains { model, result in model != source && TranscriptComparison.differs(segment.text, from: TranscriptComparison.matching(segment, in: result).map(\.text).joined()) }
+private struct TranscriptSegmentRow: View, Equatable {
+    struct ExpandedRun: Equatable, Identifiable {
+        let model: TranscriptModel
+        let text: String
+        var id: TranscriptModel { model }
+    }
+
+    let segment: TranscriptSegment
+    let showSource: Bool
+    let differs: Bool
+    let isExpanded: Bool
+    let playbackDisabled: Bool
+    let expandedRuns: [ExpandedRun]
+    let onToggle: (Int) -> Void
+    let onPlay: (Double) -> Void
+
+    // `onToggle` mutates `@State` storage and `onPlay` routes through the shared `AppModel`;
+    // `RecordingDetail` resets view identity via `.id(item.id)` when switching recordings.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.segment == rhs.segment
+            && lhs.showSource == rhs.showSource
+            && lhs.differs == rhs.differs
+            && lhs.isExpanded == rhs.isExpanded
+            && lhs.playbackDisabled == rhs.playbackDisabled
+            && lhs.expandedRuns == rhs.expandedRuns
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            VStack(alignment: .leading, spacing: 11) {
+                Button {
+                    onToggle(segment.id)
+                } label: {
+                    HStack(alignment: .top, spacing: 13) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(recordingTime(segment.start)).monospacedDigit()
+                            if showSource { Text(segment.source.name).font(.system(size: 9)) }
+                            if segment.precision == "chunk" { Text("音频块").font(.system(size: 8)) }
+                        }.font(.system(size: 10)).foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+                        Text(segment.text).font(.system(size: 13)).lineSpacing(5).frame(maxWidth: .infinity, alignment: .leading)
+                        if differs { Circle().fill(Color.orange.opacity(0.7)).frame(width: 5, height: 5).padding(.top, 6).accessibilityLabel("模型内容有差异") }
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down").font(.system(size: 9)).foregroundStyle(.tertiary)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(expandedRuns) { run in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(run.model.name).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+                                Text(run.text).font(.system(size: 12)).textSelection(.enabled)
+                            }
+                        }
+                        Button { onPlay(segment.start) } label: { Label("从 \(recordingTime(segment.start)) 回听", systemImage: "play.fill") }
+                            .font(.system(size: 11)).disabled(playbackDisabled)
+                    }.padding(13).frame(maxWidth: .infinity, alignment: .leading).background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 9))
+                }
+            }.padding(.vertical, 9)
+            Divider().opacity(0.45)
+        }
     }
 }

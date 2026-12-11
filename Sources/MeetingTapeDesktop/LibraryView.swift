@@ -162,11 +162,12 @@ struct LibraryView: View {
                 }.buttonStyle(.plain).padding(.horizontal, 10).padding(.top, 10).accessibilityLabel("显示正在录制的录音")
             }
             ScrollView {
+                let visibleRecords = model.visibleRecords
                 LazyVStack(spacing: 3) {
                     ForEach(model.pendingRecoveries) { pending in
                         pendingRecoveryRow(pending)
                     }
-                    ForEach(model.visibleRecords) { item in
+                    ForEach(visibleRecords) { item in
                         Button { model.select(item.id) } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "waveform").font(.system(size: 14)).foregroundStyle(.blue.opacity(0.65)).frame(width: 29, height: 31).background(Color.blue.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
@@ -184,7 +185,7 @@ struct LibraryView: View {
                                 .background(model.selectedID == item.id ? Color.accentColor.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 9))
                         }.buttonStyle(.plain).accessibilityLabel(item.title)
                     }
-                    if model.visibleRecords.isEmpty, !model.records.isEmpty { Text("没有找到录音").font(.system(size: 11)).foregroundStyle(.tertiary).padding(.top, 35) }
+                    if visibleRecords.isEmpty, !model.records.isEmpty { Text("没有找到录音").font(.system(size: 11)).foregroundStyle(.tertiary).padding(.top, 35) }
                 }.padding(9)
             }
             Divider()
@@ -270,7 +271,7 @@ private struct RecordingDetail: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 25) {
+            LazyVStack(alignment: .leading, spacing: 25) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 8) {
                         TextField("录音标题", text: $editedTitle).font(.system(size: 24, weight: .semibold)).textFieldStyle(.plain).focused($editing).onSubmit { commitTitle() }.disabled(model.libraryReadOnly).accessibilityLabel("录音标题")
@@ -279,12 +280,23 @@ private struct RecordingDetail: View {
                     Spacer()
                     Button { model.toggleStar(item.id) } label: { Image(systemName: item.starred ? "star.fill" : "star").foregroundStyle(item.starred ? .orange.opacity(0.75) : .secondary).frame(width: 30, height: 30) }.buttonStyle(.plain).disabled(model.libraryReadOnly).accessibilityLabel(item.starred ? "取消标记" : "标记录音")
                 }
-                waveformPanel
+                WaveformPanelView(
+                    playback: model.playback,
+                    item: item,
+                    playbackDisabled: !item.exists || model.active || model.operation != nil,
+                    onTogglePlayback: { model.togglePlayback() },
+                    onSeek: { model.seek($0) }
+                )
                 MeetingMinutesView(model: model, item: item)
                 if let liveArchive { LiveCaptionArchiveView(model: model, item: item, archive: liveArchive) }
                 if let liveArchive { CaptionStatisticsView(archive: liveArchive) }
                 if let liveArchiveError { Text(liveArchiveError).font(.system(size: 11)).foregroundStyle(.orange) }
-                TranscriptSection(model: model, item: item)
+                TranscriptSection(
+                    item: item,
+                    recordingActive: model.active,
+                    playbackDisabled: model.active || model.operation != nil,
+                    onPlaySegment: { model.playSegment($0) }
+                )
                 HStack(alignment: .top, spacing: 35) {
                     VStack(alignment: .leading, spacing: 15) {
                         Text("录音来源").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
@@ -322,7 +334,22 @@ private struct RecordingDetail: View {
 
     private func commitTitle() { if editedTitle != item.title { model.rename(item.id, to: editedTitle) } }
 
-    private var waveformPanel: some View {
+    private func sourceRow(_ title: String, _ description: String, _ symbol: String, _ color: Color) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(color.opacity(0.7)).frame(width: 30, height: 32).background(color.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 5) { Text(title).font(.system(size: 12)); Text(description).font(.system(size: 10)).foregroundStyle(.tertiary) }
+        }
+    }
+}
+
+private struct WaveformPanelView: View {
+    @ObservedObject var playback: PlaybackState
+    let item: RecordingItem
+    let playbackDisabled: Bool
+    let onTogglePlayback: () -> Void
+    let onSeek: (Double) -> Void
+
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 Label("系统音频", systemImage: "circle.fill").foregroundStyle(.blue.opacity(0.6))
@@ -331,25 +358,18 @@ private struct RecordingDetail: View {
             }.font(.system(size: 9)).padding(16)
             Divider().opacity(0.45)
             VStack(spacing: 16) {
-                RecordedWave(levels: model.waveform.system, color: .blue.opacity(0.45)).frame(height: 48)
-                RecordedWave(levels: model.waveform.microphone, color: .teal.opacity(0.5)).frame(height: 48)
+                RecordedWave(levels: playback.waveform.system, color: .blue.opacity(0.45)).frame(height: 48)
+                RecordedWave(levels: playback.waveform.microphone, color: .teal.opacity(0.5)).frame(height: 48)
                 HStack { Text("00:00"); Spacer(); Text(recordingTime(item.snapshot.elapsedSeconds / 2)); Spacer(); Text(recordingTime(item.snapshot.elapsedSeconds)) }.font(.system(size: 9, design: .monospaced)).foregroundStyle(.tertiary)
             }.padding(18)
             Divider().opacity(0.45)
             HStack(spacing: 12) {
-                Button { model.togglePlayback() } label: { Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.system(size: 13)).foregroundStyle(.white).frame(width: 33, height: 33).background(Color.accentColor, in: Circle()) }.buttonStyle(.plain).disabled(!model.playing && (!item.exists || model.active || model.operation != nil)).accessibilityLabel(model.playing ? "暂停播放" : "播放录音")
-                Text(recordingTime(model.playbackSeconds)).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).frame(width: 42)
-                Slider(value: Binding(get: { model.playbackSeconds }, set: { model.seek($0) }), in: 0...max(model.playbackDuration, 1)).controlSize(.mini).disabled(model.playbackDuration == 0).accessibilityLabel("播放进度")
-                Text(recordingTime(model.playbackDuration > 0 ? model.playbackDuration : item.snapshot.elapsedSeconds)).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                Button { onTogglePlayback() } label: { Image(systemName: playback.playing ? "pause.fill" : "play.fill").font(.system(size: 13)).foregroundStyle(.white).frame(width: 33, height: 33).background(Color.accentColor, in: Circle()) }.buttonStyle(.plain).disabled(!playback.playing && playbackDisabled).accessibilityLabel(playback.playing ? "暂停播放" : "播放录音")
+                Text(recordingTime(playback.seconds)).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).frame(width: 42)
+                Slider(value: Binding(get: { playback.seconds }, set: { onSeek($0) }), in: 0...max(playback.duration, 1)).controlSize(.mini).disabled(playback.duration == 0).accessibilityLabel("播放进度")
+                Text(recordingTime(playback.duration > 0 ? playback.duration : item.snapshot.elapsedSeconds)).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
             }.padding(15)
         }.background(Color.blue.opacity(0.022), in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.045)))
-    }
-
-    private func sourceRow(_ title: String, _ description: String, _ symbol: String, _ color: Color) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(color.opacity(0.7)).frame(width: 30, height: 32).background(color.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            VStack(alignment: .leading, spacing: 5) { Text(title).font(.system(size: 12)); Text(description).font(.system(size: 10)).foregroundStyle(.tertiary) }
-        }
     }
 }
 

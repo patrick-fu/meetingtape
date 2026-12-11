@@ -177,7 +177,7 @@ final class MeetingMinutesModel: ObservableObject {
 
     private func considerAutomatic(_ tasks: [TranscriptionTask]) {
         guard acceptingAutomatic, let settings = try? TextModelConfiguration().load(), settings.automatic, settings.configured, let since = settings.automaticSince else { return }
-        let eligible = tasks.filter { $0.finished && $0.sessionID != nil && (ISO8601DateFormatter().date(from: $0.createdAt) ?? .distantPast) >= since }
+        let eligible = tasks.filter { $0.finished && $0.sessionID != nil && (ISO8601Timestamp.date(from: $0.createdAt) ?? .distantPast) >= since }
         for id in Set(eligible.compactMap(\.sessionID)) where !considered.contains(id) && jobs[id] == nil {
             guard !tasks.contains(where: { $0.sessionID == id && !$0.finished }) else { continue }
             prepareAutomatic(id, settings: settings)

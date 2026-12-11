@@ -2,13 +2,64 @@ import AVFoundation
 import Foundation
 import MeetingTapeCore
 
-struct RecordingItem: Codable, Identifiable, Sendable {
-    var snapshot: SessionSnapshot
+enum ISO8601Timestamp {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static let formatter = ISO8601DateFormatter()
+
+    static func date(from value: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return formatter.date(from: value)
+    }
+
+    static func string(from date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return formatter.string(from: date)
+    }
+}
+
+struct RecordingItem: Codable, Identifiable, Equatable, Sendable {
+    var snapshot: SessionSnapshot {
+        didSet {
+            if snapshot.startedAt != oldValue.startedAt {
+                cachedDate = ISO8601Timestamp.date(from: snapshot.startedAt) ?? .distantPast
+            }
+        }
+    }
     var title: String
     var starred = false
+    private var cachedDate: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case snapshot, title, starred
+    }
+
+    init(snapshot: SessionSnapshot, title: String, starred: Bool = false) {
+        self.snapshot = snapshot
+        self.title = title
+        self.starred = starred
+        self.cachedDate = ISO8601Timestamp.date(from: snapshot.startedAt) ?? .distantPast
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let snapshot = try container.decode(SessionSnapshot.self, forKey: .snapshot)
+        let title = try container.decode(String.self, forKey: .title)
+        let starred = try container.decodeIfPresent(Bool.self, forKey: .starred) ?? false
+        self.init(snapshot: snapshot, title: title, starred: starred)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(snapshot, forKey: .snapshot)
+        try container.encode(title, forKey: .title)
+        try container.encode(starred, forKey: .starred)
+    }
+
     var id: String { snapshot.outputPath ?? snapshot.sessionID }
     var url: URL { URL(fileURLWithPath: id) }
-    var date: Date { ISO8601DateFormatter().date(from: snapshot.startedAt) ?? .distantPast }
+    var date: Date { cachedDate }
     var exists: Bool { FileManager.default.fileExists(atPath: id) }
 }
 

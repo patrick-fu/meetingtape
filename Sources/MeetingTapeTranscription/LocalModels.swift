@@ -2,7 +2,7 @@ import AVFoundation
 import CryptoKit
 import Foundation
 
-public struct TranscriptionInventory: Codable, Sendable {
+public struct TranscriptionInventory: Codable, Sendable, Equatable {
     public var settings: TranscriptionSettings
     public var memoryGiB: Int
     public var recommendedProfile: String
