@@ -16,6 +16,7 @@ struct MeetingMinutesView: View {
     @State private var message: String?
     @State private var run: MinutesRun?
     @State private var citation: TranscriptCitation?
+    @State private var loadedSessionID: String?
 
     init(model: AppModel, item: RecordingItem) {
         self.model = model; self.item = item
@@ -96,7 +97,12 @@ struct MeetingMinutesView: View {
                 }
             }.padding(24).frame(maxWidth: 960, alignment: .leading).frame(maxWidth: .infinity)
         }
-        .task(id: sessionID) { selectedID = ""; editing = false; citation = nil; reload() }
+        .task(id: sessionID) {
+            guard loadedSessionID != sessionID else { return }
+            loadedSessionID = sessionID
+            selectedID = ""; editing = false; citation = nil
+            reload()
+        }
         .onReceive(minutes.$revision) { _ in reload() }
         .onReceive(transcription.$results) { _ in refreshSources() }
         .onReceive(captions.$archiveRevision) { _ in refreshSources() }

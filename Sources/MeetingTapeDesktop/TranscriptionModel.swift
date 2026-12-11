@@ -21,6 +21,8 @@ actor TranscriptionWorker {
     struct Snapshot: Sendable {
         var tasks: [TranscriptionTask]
         var results: [String: [TranscriptModel: TranscriptResult]]
+        var resultsRevision: UInt64
+        var changedTaskIDs: Set<String>
         var inventory: TranscriptionInventory
     }
 
@@ -28,6 +30,7 @@ actor TranscriptionWorker {
     private let checkCredentials: @Sendable () -> Bool
     private var cachedCredentialConfigured: Bool?
     private var resultCache: [ResultCacheKey: CachedResult] = [:]
+    private var resultsRevision: UInt64 = 0
     private(set) var resultDecodeCount = 0
     private(set) var credentialCheckCount = 0
     private(set) var refreshCount = 0
@@ -62,8 +65,17 @@ actor TranscriptionWorker {
             return task
         }
 
-        let activeTaskIDs = Set(tasks.map(\.id))
-        resultCache = resultCache.filter { activeTaskIDs.contains($0.key.taskID) }
+        var activeKeys: Set<ResultCacheKey> = []
+        for task in tasks {
+            for run in task.runs {
+                activeKeys.insert(ResultCacheKey(taskID: task.id, model: run.model))
+            }
+        }
+        var changedTaskIDs: Set<String> = []
+        for (key, cached) in resultCache where !activeKeys.contains(key) {
+            if cached.result != nil { changedTaskIDs.insert(key.taskID) }
+            resultCache.removeValue(forKey: key)
+        }
 
         var values: [String: [TranscriptModel: TranscriptResult]] = [:]
         for task in tasks {
@@ -88,8 +100,10 @@ actor TranscriptionWorker {
                     }
                     continue
                 }
+                let previousResult = resultCache[key]?.result
                 if let decoded = try? store.resultWithSignatures(task.id, model: run.model) {
                     resultDecodeCount += 1
+                    if previousResult != decoded.result { changedTaskIDs.insert(task.id) }
                     resultCache[key] = CachedResult(
                         revision: run.revision,
                         runState: run.state,
@@ -99,6 +113,7 @@ actor TranscriptionWorker {
                     )
                     values[task.id, default: [:]][run.model] = decoded.result
                 } else if signatures.allSatisfy({ $0 == nil }) {
+                    if previousResult != nil { changedTaskIDs.insert(task.id) }
                     resultCache[key] = CachedResult(
                         revision: run.revision,
                         runState: run.state,
@@ -109,14 +124,16 @@ actor TranscriptionWorker {
                 } else {
                     // Do not negative-cache on read/decode failure when a file existed:
                     // avoids TOCTOU caching nil under a newly replaced valid file's signature.
+                    if previousResult != nil { changedTaskIDs.insert(task.id) }
                     resultCache.removeValue(forKey: key)
                 }
             }
         }
+        if !changedTaskIDs.isEmpty { resultsRevision &+= 1 }
 
         let configured = credentialConfigured(forceRefresh: forceCredentialRefresh)
         let inventory = try LocalModels.inventory(includeExisting: false, credentialConfigured: configured, store: store)
-        return Snapshot(tasks: tasks, results: values, inventory: inventory)
+        return Snapshot(tasks: tasks, results: values, resultsRevision: resultsRevision, changedTaskIDs: changedTaskIDs, inventory: inventory)
     }
 
     func start(inputPath: String, models: [TranscriptModel]) throws {
@@ -176,9 +193,36 @@ actor TranscriptionWorker {
 
 @MainActor
 final class TranscriptionModel: ObservableObject {
+    struct CachedTaskComparison {
+        var indexes: [TranscriptModel: TranscriptComparison.Index]
+        var differingIDs: [TranscriptModel: Set<Int>] = [:]
+
+        func matching(_ segment: TranscriptSegment, in model: TranscriptModel) -> [TranscriptSegment] {
+            indexes[model]?.matching(segment) ?? []
+        }
+    }
+
     @Published var inventory: TranscriptionInventory?
-    @Published var tasks: [TranscriptionTask] = []
-    @Published var results: [String: [TranscriptModel: TranscriptResult]] = [:]
+    @Published var tasks: [TranscriptionTask] = [] { didSet { rebuildTaskLookup() } }
+    @Published var results: [String: [TranscriptModel: TranscriptResult]] = [:] {
+        didSet {
+            if applyingSnapshotResults {
+                if let changedTaskIDs = pendingChangedTaskIDs {
+                    for taskID in changedTaskIDs {
+                        comparisonCache.removeValue(forKey: taskID)
+                        comparisonCacheOrder.removeAll { $0 == taskID }
+                    }
+                } else {
+                    comparisonCache.removeAll()
+                    comparisonCacheOrder.removeAll()
+                }
+            } else {
+                lastAppliedResultsRevision = nil
+                comparisonCache.removeAll()
+                comparisonCacheOrder.removeAll()
+            }
+        }
+    }
     @Published var message: String?
     @Published var busy = false
     @Published var updating = false
@@ -209,6 +253,16 @@ final class TranscriptionModel: ObservableObject {
     private var pendingCredentialRefresh = false
     private var existingRoot: URL?
     private var lastReportedUpdateBusy: Bool?
+    private var lastAppliedResultsRevision: UInt64?
+    private var applyingSnapshotResults = false
+    private var pendingChangedTaskIDs: Set<String>?
+    private var canonicalPathCache: [String: String] = [:]
+    private var tasksByCanonicalPath: [String: TranscriptionTask] = [:]
+    private var comparisonCache: [String: CachedTaskComparison] = [:]
+    private var comparisonCacheOrder: [String] = []
+    private static let maxComparisonCacheEntries = 6
+    private static let maxCanonicalPathCacheEntries = 256
+    private(set) var comparisonBuildCount = 0
 
     init(storeRoot: URL? = nil,
          pollInterval: Duration = .seconds(2),
@@ -380,9 +434,17 @@ final class TranscriptionModel: ObservableObject {
                     if wasExternal { pendingExternalRefresh = true }
                     return overallSuccess
                 }
-                self.tasks = snapshot.tasks
-                self.results = snapshot.results
-                self.inventory = snapshot.inventory
+                if self.tasks != snapshot.tasks { self.tasks = snapshot.tasks }
+                if lastAppliedResultsRevision != snapshot.resultsRevision {
+                    let evictedIDs = lastAppliedResultsRevision == nil ? nil : snapshot.changedTaskIDs
+                    lastAppliedResultsRevision = snapshot.resultsRevision
+                    applyingSnapshotResults = true
+                    pendingChangedTaskIDs = evictedIDs
+                    self.results = snapshot.results
+                    pendingChangedTaskIDs = nil
+                    applyingSnapshotResults = false
+                }
+                if self.inventory != snapshot.inventory { self.inventory = snapshot.inventory }
                 stateLoaded = true
                 overallSuccess = true
                 updatePollingState()
@@ -395,7 +457,73 @@ final class TranscriptionModel: ObservableObject {
         return overallSuccess
     }
 
-    func task(for path: String) -> TranscriptionTask? { tasks.first { URL(fileURLWithPath: $0.inputPath).resolvingSymlinksInPath().path == URL(fileURLWithPath: path).resolvingSymlinksInPath().path } }
+    private func canonicalPath(for path: String) -> String {
+        if let cached = canonicalPathCache[path] { return cached }
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        if canonicalPathCache.count >= Self.maxCanonicalPathCacheEntries {
+            canonicalPathCache.removeAll(keepingCapacity: true)
+        }
+        canonicalPathCache[path] = resolved
+        return resolved
+    }
+
+    private func rebuildTaskLookup() {
+        canonicalPathCache.removeAll(keepingCapacity: true)
+        var lookup: [String: TranscriptionTask] = [:]
+        lookup.reserveCapacity(tasks.count)
+        for task in tasks {
+            let key = canonicalPath(for: task.inputPath)
+            if lookup[key] == nil {
+                lookup[key] = task
+            }
+        }
+        tasksByCanonicalPath = lookup
+    }
+
+    func task(for path: String) -> TranscriptionTask? {
+        tasksByCanonicalPath[canonicalPath(for: path)]
+    }
+
+    func comparison(for taskID: String, activeModel: TranscriptModel) -> (indexes: [TranscriptModel: TranscriptComparison.Index], differingIDs: Set<Int>) {
+        guard let taskResults = results[taskID], !taskResults.isEmpty else {
+            return ([:], [])
+        }
+        var entry: CachedTaskComparison
+        if let cached = comparisonCache[taskID] {
+            entry = cached
+        } else {
+            var indexes: [TranscriptModel: TranscriptComparison.Index] = [:]
+            indexes.reserveCapacity(taskResults.count)
+            for (model, result) in taskResults {
+                indexes[model] = TranscriptComparison.Index(result: result)
+            }
+            comparisonBuildCount += 1
+            entry = CachedTaskComparison(indexes: indexes)
+        }
+        if let cachedDiffs = entry.differingIDs[activeModel] {
+            touchComparisonCacheOrder(taskID)
+            return (entry.indexes, cachedDiffs)
+        }
+        let diffs: Set<Int>
+        if let activeResult = taskResults[activeModel] {
+            diffs = TranscriptComparison.differingSegmentIDs(for: activeResult, against: entry.indexes)
+        } else {
+            diffs = []
+        }
+        entry.differingIDs[activeModel] = diffs
+        comparisonCache[taskID] = entry
+        touchComparisonCacheOrder(taskID)
+        while comparisonCacheOrder.count > Self.maxComparisonCacheEntries {
+            let evicted = comparisonCacheOrder.removeFirst()
+            comparisonCache.removeValue(forKey: evicted)
+        }
+        return (entry.indexes, diffs)
+    }
+
+    private func touchComparisonCacheOrder(_ taskID: String) {
+        comparisonCacheOrder.removeAll { $0 == taskID }
+        comparisonCacheOrder.append(taskID)
+    }
 
     func start(_ item: RecordingItem, models: [TranscriptModel]) {
         let inputPath = item.url.path

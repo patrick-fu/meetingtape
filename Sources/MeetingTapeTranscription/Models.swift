@@ -20,7 +20,7 @@ public struct LocalInstallation: Codable, Sendable, Equatable {
     public var available: Bool { ready == true && FileManager.default.isExecutableFile(atPath: python) && FileManager.default.fileExists(atPath: model + "/config.json") }
 }
 
-public struct TranscriptionSettings: Codable, Sendable {
+public struct TranscriptionSettings: Codable, Sendable, Equatable {
     public var schemaVersion = 1
     public var models: [TranscriptModel] = [.qwen]
     public var automatic = false
@@ -43,7 +43,7 @@ public struct TranscriptSegment: Codable, Sendable, Identifiable, Equatable {
     }
 }
 
-public struct TranscriptResult: Codable, Sendable {
+public struct TranscriptResult: Codable, Sendable, Equatable {
     public var model: TranscriptModel
     public var revision: String
     public var segments: [TranscriptSegment]
@@ -57,7 +57,7 @@ public enum TranscriptRunState: String, Codable, Sendable {
     public var finished: Bool { self == .succeeded || self == .failed || self == .partial }
 }
 
-public struct TranscriptAttempt: Codable, Sendable, Identifiable {
+public struct TranscriptAttempt: Codable, Sendable, Identifiable, Equatable {
     public var id = UUID().uuidString.lowercased()
     public var queuedAt: String
     public var startedAt: String
@@ -73,7 +73,7 @@ public struct TranscriptAttempt: Codable, Sendable, Identifiable {
     public var error: String?
 }
 
-public struct TranscriptSourceExecution: Codable, Sendable, Identifiable {
+public struct TranscriptSourceExecution: Codable, Sendable, Identifiable, Equatable {
     public var id: String { source.rawValue }
     public var source: TranscriptSource
     public var state: TranscriptRunState = .queued
@@ -88,7 +88,7 @@ public struct TranscriptSourceExecution: Codable, Sendable, Identifiable {
     public init(source: TranscriptSource) { self.source = source }
 }
 
-public struct TranscriptRun: Codable, Sendable, Identifiable {
+public struct TranscriptRun: Codable, Sendable, Identifiable, Equatable {
     public var id: String { model.rawValue }
     public var model: TranscriptModel
     public var installation: LocalInstallation?
@@ -115,7 +115,7 @@ public struct TranscriptRun: Codable, Sendable, Identifiable {
     }
 }
 
-public struct TranscriptionTask: Codable, Sendable, Identifiable {
+public struct TranscriptionTask: Codable, Sendable, Identifiable, Equatable {
     public var schemaVersion = 1
     public var id: String
     public var inputPath: String
@@ -138,7 +138,7 @@ public struct TranscriptionTask: Codable, Sendable, Identifiable {
     }
 }
 
-public struct ModelInstallationStatus: Codable, Sendable {
+public struct ModelInstallationStatus: Codable, Sendable, Equatable {
     public var model: TranscriptModel
     public var profile: String
     public var state: String
@@ -153,12 +153,178 @@ public struct TranscriptionFailure: LocalizedError, Sendable {
 }
 
 public enum TranscriptComparison {
+    private static let alphanumerics = CharacterSet.alphanumerics
+
+    public static func normalize(_ value: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(value.unicodeScalars.count)
+        for scalar in value.lowercased().unicodeScalars where alphanumerics.contains(scalar) {
+            scalars.append(scalar)
+        }
+        return String(scalars)
+    }
+
     public static func matching(_ segment: TranscriptSegment, in result: TranscriptResult) -> [TranscriptSegment] {
         result.segments.filter { $0.source == segment.source && (min($0.end, segment.end) > max($0.start, segment.start) || abs($0.start - segment.start) < 0.15) }
     }
+
     public static func differs(_ text: String, from other: String) -> Bool {
-        func normalized(_ value: String) -> String { String(value.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }) }
-        return normalized(text) != normalized(other)
+        normalize(text) != normalize(other)
+    }
+
+    public struct Index: Sendable {
+        private struct Entry: Sendable {
+            let originalIndex: Int
+            let segment: TranscriptSegment
+            let normalizedText: String
+        }
+
+        private struct Bucket: Sendable {
+            let entries: [Entry]
+            let prefixMaxEnd: [Double]
+            let allFinite: Bool
+        }
+
+        private struct NormalizedSource: Sendable {
+            let segmentID: Int
+            let rawText: String
+            let normalizedText: String
+        }
+
+        private let buckets: [TranscriptSource: Bucket]
+        private let normalizedByOffset: [NormalizedSource]
+
+        public init(result: TranscriptResult) {
+            var grouped: [TranscriptSource: [Entry]] = [:]
+            var normalizedTexts: [NormalizedSource] = []
+            normalizedTexts.reserveCapacity(result.segments.count)
+            for (offset, segment) in result.segments.enumerated() {
+                let normalized = TranscriptComparison.normalize(segment.text)
+                normalizedTexts.append(NormalizedSource(segmentID: segment.id, rawText: segment.text, normalizedText: normalized))
+                let entry = Entry(
+                    originalIndex: offset,
+                    segment: segment,
+                    normalizedText: normalized
+                )
+                grouped[segment.source, default: []].append(entry)
+            }
+            self.normalizedByOffset = normalizedTexts
+            var built: [TranscriptSource: Bucket] = [:]
+            built.reserveCapacity(grouped.count)
+            for (source, entries) in grouped {
+                let allFinite = entries.allSatisfy { $0.segment.start.isFinite && $0.segment.end.isFinite }
+                if allFinite {
+                    let sorted = entries.sorted { lhs, rhs in
+                        if lhs.segment.start != rhs.segment.start {
+                            return lhs.segment.start < rhs.segment.start
+                        }
+                        return lhs.originalIndex < rhs.originalIndex
+                    }
+                    var prefixMaxEnd: [Double] = []
+                    prefixMaxEnd.reserveCapacity(sorted.count)
+                    var runningMax = -Double.infinity
+                    for entry in sorted {
+                        if entry.segment.end > runningMax { runningMax = entry.segment.end }
+                        prefixMaxEnd.append(runningMax)
+                    }
+                    built[source] = Bucket(entries: sorted, prefixMaxEnd: prefixMaxEnd, allFinite: true)
+                } else {
+                    built[source] = Bucket(entries: entries, prefixMaxEnd: [], allFinite: false)
+                }
+            }
+            self.buckets = built
+        }
+
+        fileprivate func normalizedText(at offset: Int, matching segment: TranscriptSegment) -> String? {
+            guard normalizedByOffset.indices.contains(offset) else { return nil }
+            let cached = normalizedByOffset[offset]
+            guard cached.segmentID == segment.id, cached.rawText == segment.text else { return nil }
+            return cached.normalizedText
+        }
+
+        public func matching(_ segment: TranscriptSegment) -> [TranscriptSegment] {
+            matchingEntries(for: segment).map(\.segment)
+        }
+
+        public func differs(from segment: TranscriptSegment, normalizedSegmentText: String? = nil) -> Bool {
+            let matches = matchingEntries(for: segment)
+            let lhs = normalizedSegmentText ?? TranscriptComparison.normalize(segment.text)
+            let rhs: String
+            if matches.isEmpty {
+                rhs = ""
+            } else if matches.count == 1 {
+                rhs = matches[0].normalizedText
+            } else {
+                rhs = TranscriptComparison.normalize(matches.map(\.segment.text).joined())
+            }
+            return lhs != rhs
+        }
+
+        private func matchingEntries(for segment: TranscriptSegment) -> [Entry] {
+            guard let bucket = buckets[segment.source], !bucket.entries.isEmpty else { return [] }
+            guard bucket.allFinite, segment.start.isFinite, segment.end.isFinite else {
+                var matched = bucket.entries.filter {
+                    let candidate = $0.segment
+                    return min(candidate.end, segment.end) > max(candidate.start, segment.start)
+                        || abs(candidate.start - segment.start) < 0.15
+                }
+                if bucket.allFinite && matched.count > 1 {
+                    matched.sort { $0.originalIndex < $1.originalIndex }
+                }
+                return matched
+            }
+
+            let entries = bucket.entries
+            // Pad pruning bounds slightly so IEEE-754 rounding near 0.15 never skips a matching entry.
+            let upperLimit = max(segment.end, segment.start + 0.151)
+            var low = 0
+            var high = entries.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if entries[mid].segment.start < upperLimit {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+
+            let lowerStartLimit = segment.start - 0.151
+            var matched: [Entry] = []
+            var index = low - 1
+            while index >= 0 {
+                if bucket.prefixMaxEnd[index] <= segment.start && entries[index].segment.start <= lowerStartLimit {
+                    break
+                }
+                let candidate = entries[index].segment
+                if min(candidate.end, segment.end) > max(candidate.start, segment.start)
+                    || abs(candidate.start - segment.start) < 0.15 {
+                    matched.append(entries[index])
+                }
+                index -= 1
+            }
+
+            if matched.count > 1 {
+                matched.sort { $0.originalIndex < $1.originalIndex }
+            }
+            return matched
+        }
+    }
+
+    public static func differingSegmentIDs(
+        for result: TranscriptResult,
+        against indexes: [TranscriptModel: Index]
+    ) -> Set<Int> {
+        let comparisons = indexes.filter { $0.key != result.model }.map(\.value)
+        guard !comparisons.isEmpty else { return [] }
+        let selfIndex = indexes[result.model]
+        var differing: Set<Int> = []
+        for (offset, segment) in result.segments.enumerated() {
+            let normalized = selfIndex?.normalizedText(at: offset, matching: segment) ?? normalize(segment.text)
+            if comparisons.contains(where: { $0.differs(from: segment, normalizedSegmentText: normalized) }) {
+                differing.insert(segment.id)
+            }
+        }
+        return differing
     }
 }
 

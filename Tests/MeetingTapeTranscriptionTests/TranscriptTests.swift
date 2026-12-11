@@ -361,3 +361,46 @@ func downsampledTailCompletesWithoutLosingFirstChunk(sampleRate: Int, tailFrames
     #expect(source.completedChunks == 2)
     #expect(try store.result(task.id, model: .moss).segments.map(\.text) == ["第一块正文"])
 }
+
+@Test func comparisonIndexMatchesLinearScanAcrossEdgeCases() {
+    // Unsorted segments, long enclosing spans, zero-duration segments, exact 0.15s boundary, and mixed sources.
+    let targetSegments: [TranscriptSegment] = [
+        TranscriptSegment(id: 10, start: 20.0, end: 22.0, text: "Later segment", source: .system),
+        TranscriptSegment(id: 11, start: 0.0, end: 50.0, text: "Long enclosing span", source: .system),
+        TranscriptSegment(id: 12, start: 10.0, end: 10.0, text: "Zero duration", source: .system),
+        TranscriptSegment(id: 13, start: 10.1499, end: 10.2, text: "Within 0.15", source: .system),
+        TranscriptSegment(id: 14, start: 10.15, end: 10.2, text: "At 0.15 boundary", source: .system),
+        TranscriptSegment(id: 15, start: 9.8501, end: 9.9, text: "Before within 0.15", source: .system),
+        TranscriptSegment(id: 16, start: 10.0, end: 12.0, text: "Mic only", source: .microphone),
+        TranscriptSegment(id: 17, start: 10.0, end: 11.0, text: "Duplicate start", source: .system),
+    ]
+    let other = TranscriptResult(model: .moss, revision: "edge", segments: targetSegments)
+    let index = TranscriptComparison.Index(result: other)
+
+    let queries: [TranscriptSegment] = [
+        TranscriptSegment(id: 0, start: 10.0, end: 10.0, text: "Long enclosing span Zero duration Within 0.15 Before within 0.15 Duplicate start", source: .system),
+        TranscriptSegment(id: 1, start: 21.0, end: 21.5, text: "Later segment, Long enclosing span!", source: .system),
+        TranscriptSegment(id: 2, start: 10.0, end: 10.5, text: "mic only!", source: .microphone),
+        TranscriptSegment(id: 3, start: 60.0, end: 62.0, text: "Unmatched", source: .system),
+        TranscriptSegment(id: 4, start: 10.0, end: 12.0, text: "Different source", source: .merged),
+        TranscriptSegment(id: 5, start: .nan, end: 10.0, text: "NaN query", source: .system),
+        TranscriptSegment(id: 6, start: 0.0, end: .infinity, text: "Infinite end query", source: .system),
+    ]
+
+    for query in queries {
+        let expectedMatches = TranscriptComparison.matching(query, in: other)
+        let indexedMatches = index.matching(query)
+        #expect(indexedMatches == expectedMatches)
+
+        let expectedDiff = TranscriptComparison.differs(query.text, from: expectedMatches.map(\.text).joined())
+        let indexedDiff = index.differs(from: query)
+        #expect(indexedDiff == expectedDiff)
+    }
+
+    let primary = TranscriptResult(model: .qwen, revision: "edge", segments: queries)
+    let differing = TranscriptComparison.differingSegmentIDs(for: primary, against: [.qwen: TranscriptComparison.Index(result: primary), .moss: index])
+    let expectedDiffering = Set(queries.filter { query in
+        TranscriptComparison.differs(query.text, from: TranscriptComparison.matching(query, in: other).map(\.text).joined())
+    }.map(\.id))
+    #expect(differing == expectedDiffering)
+}
