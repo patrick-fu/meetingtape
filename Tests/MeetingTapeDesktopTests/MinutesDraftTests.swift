@@ -58,3 +58,16 @@ func failedMinutesDraftFlushRetainsTheLatestTextForRetry() async throws {
     await reopened.minutesDrafts.restore(key)
     #expect(reopened.minutesDrafts.drafts[key]?.body == "Revised minutes")
 }
+
+@Test func taskEditsKeepNumberingAndOnlyCountTaskContent() throws {
+    let body = "## 决策\n1. 第一批\n[x] 仅作标记\n## 待办\n周五发布 [1](#minutes-ref-1)\n  2) 确认时间\n  > 周五 [1](#minutes-ref-1)\n[1](#minutes-ref-1)"
+    let document = MinutesDocument(body)
+    #expect(document.sections[0].rows.map(\.text) == ["1. 第一批", "[x] 仅作标记"])
+    #expect(document.sections[0].taskCount == 0)
+    #expect(document.sections[1].taskCount == 2)
+    let checked = try #require(document.settingTask(4, completed: true))
+    let both = try #require(MinutesDocument(checked).settingTask(5, completed: true))
+    #expect(both == body.replacingOccurrences(of: "周五发布", with: "- [x] 周五发布")
+        .replacingOccurrences(of: "2) 确认时间", with: "2) [x] 确认时间"))
+    #expect(MinutesDocument(both).sections[1].completed == 2)
+}

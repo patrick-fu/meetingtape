@@ -66,10 +66,20 @@ struct MeetingExportSheet: View {
                 Text("导出 Markdown").font(.title2.weight(.semibold))
                 Text(item.title).foregroundStyle(.secondary)
             }
-            if snapshot != nil {
+            if let snapshot {
                 exportSelection(primary: primary, selected: selected)
-                if let warnings = snapshot?.loadWarnings, !warnings.isEmpty {
-                    Text(warnings.joined(separator: " ")).font(.caption).foregroundStyle(.secondary)
+                if !snapshot.loadWarnings.isEmpty {
+                    Text(snapshot.loadWarnings.joined(separator: " ")).font(.caption).foregroundStyle(.secondary)
+                }
+                let warnings = snapshot.minutesWarnings(primary: primary, includeOtherMinutes: options.includeOtherMinutes)
+                if request != nil && !warnings.isEmpty {
+                    HStack {
+                        Label(warnings.joined(separator: " "), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        if kind == .minutes, let latest = versions.last, primary != latest.id {
+                            Button("切换到最新") { selections[.minutes] = latest.id }.disabled(saving)
+                        }
+                    }.font(.callout)
                 }
                 if let count = selected?.unreviewedCount, count > 0 {
                     Label("有 \(count) 条引文待核对。导出前可返回纪要核对原话。", systemImage: "exclamationmark.triangle")
@@ -123,7 +133,8 @@ struct MeetingExportSheet: View {
                     if selected == nil { Text("请选择版本").tag(primary) }
                     ForEach(Array(versions.enumerated()), id: \.element.id) { index, version in
                         let name = version.editionLabel.map { "版本 \(index + 1) · " + $0 } ?? version.title
-                        Text(name + (version.hasReadableBody ? "" : "（暂无可读正文）")).tag(version.id)
+                        let latest = version.kind == .minutes && index + 1 == versions.count ? " · 最新" : ""
+                        Text(name + latest + (version.hasReadableBody ? "" : "（暂无可读正文）")).tag(version.id)
                     }
                 }
                 .accessibilityLabel("导出稿本版本")
@@ -158,7 +169,7 @@ struct MeetingExportSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
             }
-            .frame(height: 180)
+            .frame(minHeight: 90, idealHeight: 160, maxHeight: 180)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.secondary.opacity(0.25)))
             .accessibilityLabel("Markdown 预览")

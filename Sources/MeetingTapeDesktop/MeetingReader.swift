@@ -200,7 +200,10 @@ struct MeetingReader: View {
                     .onSubmit { finishRename(save: true) }
                     .onExitCommand { finishRename(save: false) }
                     .onChange(of: titleFocused) { _, value in if !value { finishRename(save: true) } }
-                    .onAppear { titleFocused = true }
+                    .task {
+                        await Task.yield()
+                        if !Task.isCancelled && editingTitle { titleFocused = true }
+                    }
                     .font(.system(size: 25, weight: .bold))
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {

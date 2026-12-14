@@ -146,3 +146,20 @@ func minutesModelProducesCitedDecisionsFromIndependentTranscripts() async throws
     #expect(migrated.editKind == "relink")
     #expect(try await store.load(sessionID: sessionID).first == original)
 }
+
+@Test func checkingAPlainTaskKeepsItsFollowingQuoteVerified() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = MeetingMinutesStore(directory: directory)
+    let session = UUID().uuidString.lowercased()
+    let body = "## 待办\n确认时间\n  > 周五交付 [1](#minutes-ref-1)"
+    let original = MeetingMinutesVersion(id: UUID().uuidString.lowercased(), sessionID: session, parentID: nil,
+        createdAt: Date(), language: "zh", provider: "synthetic", model: "fixture",
+        sourceFingerprint: try MeetingMinutesGenerator.fingerprint([minutesSource]), body: body,
+        citations: [minutesSource], candidateTerms: [], usage: nil, elapsedSeconds: nil, partial: false)
+    try await store.append(original)
+    let checked = try await store.edit(sessionID: session, body: body.replacingOccurrences(of: "确认时间", with: "- [x] 确认时间"), parentID: original.id)
+    #expect(checked.reviewCitationIndices == nil)
+    let changed = try await store.edit(sessionID: session, body: body.replacingOccurrences(of: "确认时间", with: "延迟交付"), parentID: original.id)
+    #expect(changed.reviewCitationIndices == [0])
+}

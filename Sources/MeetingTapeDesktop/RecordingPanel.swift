@@ -269,7 +269,10 @@ private struct RecordingPanelView: View {
             Circle().fill(presentation.busy ? Color.secondary : .red).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             Text(recordingTime(presentation.elapsed)).font(.system(size: 13, weight: .semibold)).monospacedDigit()
-            LiveWave(levels: Array(model.liveLevels.suffix(12))).frame(width: waveWidth, height: 16)
+                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+            LiveWave(levels: Array(model.liveLevels.suffix(12)))
+                .frame(minWidth: 20, idealWidth: waveWidth, maxWidth: waveWidth, minHeight: 16, maxHeight: 16)
+                .layoutPriority(-1)
                 .accessibilityHidden(true)
         }
         .overlay { PanelDragRegion().accessibilityHidden(true) }

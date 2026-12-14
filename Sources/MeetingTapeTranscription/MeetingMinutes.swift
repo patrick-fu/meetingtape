@@ -3,6 +3,36 @@ import Foundation
 import CryptoKit
 import Darwin
 
+package struct MinutesListLine {
+    package let marker: String
+    package let checked: Bool?
+    package let text: String
+
+    package static func isTaskHeading(_ title: String) -> Bool {
+        ["待办", "待办事项", "action items"].contains(title.lowercased())
+    }
+
+    package init(_ line: String, taskSection: Bool) {
+        let trimmed = line.drop(while: \.isWhitespace)
+        let prefix = trimmed.prefixMatch(of: /(?:[-*]|[0-9]{1,9}[.)]) +/).map { String($0.output) } ?? ""
+        marker = taskSection || prefix.first == "-" || prefix.first == "*" ? prefix : ""
+        guard taskSection || !marker.isEmpty else {
+            checked = nil
+            text = String(trimmed)
+            return
+        }
+        let content = trimmed.dropFirst(marker.count)
+        if content.hasPrefix("[x] ") || content.hasPrefix("[X] ") {
+            checked = true
+        } else if content.hasPrefix("[ ] ") {
+            checked = false
+        } else {
+            checked = nil
+        }
+        text = String(content.dropFirst(checked == nil ? 0 : 4))
+    }
+}
+
 public struct MinutesGenerationOutput: Sendable {
     public let content: String
     public let usage: [String: Int]?
@@ -74,11 +104,19 @@ public struct MeetingMinutesVersion: Codable, Sendable, Equatable, Identifiable 
         func uses(_ body: String) -> [Int: [String]] {
             var lines: [Int: [String]] = [:]
             var precedingItem = ""
+            var taskSection = false
             for line in body.components(separatedBy: .newlines) {
                 let content = line.trimmingCharacters(in: .whitespaces)
-                let comparable = ["- [x] ", "- [X] ", "- [ ] ", "* [x] ", "* [X] ", "* [ ] "]
-                    .contains(where: { content.hasPrefix($0) }) ? String(content.prefix(2) + content.dropFirst(6)) : content
-                if comparable.hasPrefix("- ") || comparable.hasPrefix("* ") {
+                if content.hasPrefix("# ") || content.hasPrefix("## ") {
+                    let title = String(content.drop(while: { $0 == "#" || $0 == " " }))
+                    taskSection = MinutesListLine.isTaskHeading(title)
+                    precedingItem = ""
+                }
+                let item = MinutesListLine(content, taskSection: taskSection)
+                let plainTask = taskSection && item.marker.isEmpty && !content.isEmpty
+                    && !content.hasPrefix(">") && !content.hasPrefix("#")
+                let comparable = (plainTask ? "- " : item.marker) + item.text
+                if !item.marker.isEmpty || plainTask {
                     precedingItem = comparable
                 } else if !comparable.isEmpty, !comparable.hasPrefix("> ") {
                     precedingItem = ""

@@ -231,24 +231,40 @@ struct OnboardingView: View {
         let primary = preferences.value.models.first ?? .qwen
         let live = MeetingSetup.recognition(captions.recognitionProvider, inventory: inventory, senseVoice: senseVoice)
         let post = MeetingSetup.post(primary, inventory: inventory)
+        let translation = captions.provider == .local ? MeetingSetupStatus.ready : MeetingSetup.doubao(inventory: inventory)
+        let recognitionDetail = captions.recognitionProvider == .senseVoice ? "在本机识别语音" : "音频将发送给豆包"
+        let translator = captions.provider.name
         return Group {
             Text("只录音可以直接开始。字幕、转写和纪要可随时在设置中开启。")
                 .font(.callout).foregroundStyle(.secondary)
             SettingsGroup("录音与整理") {
-                SettingsRow("实时字幕", detail: captions.recognitionProvider.name, symbol: "captions.bubble") {
+                SettingsRow("实时字幕", detail: "\(recognitionDetail) · \(live.label)", symbol: "captions.bubble") {
+                    Picker("语音识别", selection: Binding(get: { captions.recognitionProvider }, set: { captions.setRecognitionProvider($0) })) {
+                        ForEach(LiveRecognitionProvider.allCases) { Text($0.name).tag($0) }
+                    }.labelsHidden().frame(width: 155)
                     Toggle("显示原文", isOn: Binding(get: { captions.enabled }, set: { enabled in
                         if enabled, let missing = live.repair { repair = missing }
                         else { captions.setEnabled(enabled) }
                     })).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        .disabled(!captions.enabled && !live.usable && live.repair == nil)
                     configure(live.repair ?? (captions.recognitionProvider == .senseVoice ? .senseVoice : .doubao), label: live.label)
                 }
                 Divider()
-                SettingsRow("实时翻译", detail: captions.provider.name, symbol: "globe") {
-                    Toggle("显示译文", isOn: Binding(get: { captions.translationEnabled }, set: { enabled in
-                        if enabled, let missing = live.repair { repair = missing }
-                        else { captions.setTranslationEnabled(enabled) }
-                    })).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    configure(captions.provider == .local ? .translation(captions.targetLanguage) : .doubao, label: "配置…")
+                SettingsRow("实时翻译", detail: "\(translator) · 需先识别语音", symbol: "globe") {
+                    if !captions.translationEnabled, let missing = live.repair {
+                        Button("先配置语音识别…") { repair = missing }
+                    } else {
+                        Toggle("显示译文", isOn: Binding(get: { captions.translationEnabled }, set: { enabled in
+                            if enabled, let missing = translation.repair { repair = missing }
+                            else { captions.setTranslationEnabled(enabled) }
+                        })).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                            .disabled(!captions.translationEnabled && (!live.usable || !translation.usable && translation.repair == nil))
+                    }
+                    if captions.provider == .local {
+                        Button("语言包…") { repair = .translation(captions.targetLanguage) }
+                    } else {
+                        configure(.doubao, label: translation.label)
+                    }
                 }
                 Divider()
                 SettingsRow("录后转写", detail: preferences.value.models.map(\.name).joined(separator: "、"), symbol: "waveform") {
@@ -257,7 +273,7 @@ struct OnboardingView: View {
                     configure(post.repair ?? (primary.local ? .post(primary) : .doubao), label: post.label)
                 }
                 Divider()
-                SettingsRow("会议纪要", detail: textSettings?.provider.name, symbol: "sparkles") {
+                SettingsRow("会议纪要", detail: minutesDetail, symbol: "sparkles") {
                     if let textSettings {
                         Toggle("自动生成", isOn: Binding(get: { textSettings.automatic }, set: { setAutomaticMinutes($0) }))
                             .labelsHidden().toggleStyle(.switch).controlSize(.small)
@@ -272,6 +288,14 @@ struct OnboardingView: View {
                 Text(message).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
         }
+    }
+
+    private var minutesDetail: String {
+        guard let settings = textSettings else { return minutesStatus.label }
+        if settings.automatic && !minutesStatus.usable {
+            return "\(settings.provider.name)未就绪，录后不会自动生成纪要。"
+        }
+        return "\(settings.provider.name) · \(minutesStatus.label)"
     }
 
     private func configure(_ action: MeetingSetupRepair, label: String) -> some View {

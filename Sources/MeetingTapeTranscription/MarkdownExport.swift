@@ -163,12 +163,32 @@ public struct TranscriptExportSnapshot: Sendable {
         return lines.joined(separator: "\n")
     }
 
+    package func minutesWarnings(primary: String, includeOtherMinutes: Bool) -> [String] {
+        let minutes = versions.filter { $0.kind == .minutes }
+        var warnings: [String] = []
+        if let index = minutes.firstIndex(where: { $0.id == primary }), index + 1 < minutes.count {
+            warnings.append("主稿为历史版本 \(index + 1)，最新为版本 \(minutes.count)。")
+        }
+        if includeOtherMinutes {
+            let others = minutes.filter { $0.id != primary }
+            if !others.isEmpty {
+                let pending = others.reduce(0) { $0 + $1.unreviewedCount }
+                let review = pending > 0 ? "其中有 \(pending) 条引文待核对。" : ""
+                warnings.append("附录含 \(others.count) 份其他纪要，结论可能不同。" + review)
+            }
+        }
+        return warnings
+    }
+
     public func markdown(primary: String, options: MeetingMarkdownOptions) throws -> String {
         guard let selected = versions.first(where: { $0.id == primary }), selected.hasReadableBody else {
             throw TranscriptionFailure("所选版本的正文缺失或不可读取。")
         }
         let otherMinutes = options.includeOtherMinutes ? versions.filter { $0.kind == .minutes && $0.id != primary } : []
         var lines = ["# " + Self.text(title), "", Self.text(selected.title), ""]
+        for warning in minutesWarnings(primary: primary, includeOtherMinutes: options.includeOtherMinutes) {
+            lines += ["> " + warning, ""]
+        }
         if selected.unreviewedCount > 0 {
             lines += [selected.minutes?.language.hasPrefix("zh") == true
                       ? "> 有 \(selected.unreviewedCount) 条引文待核对。以下正文可能与会议原话不同。"
@@ -177,8 +197,11 @@ public struct TranscriptExportSnapshot: Sendable {
         lines += Self.body(selected, options: options, includeCoverage: options.includeStatistics)
         if !otherMinutes.isEmpty {
             lines += ["", "## 其他纪要版本", ""]
-            for version in otherMinutes {
-                lines += ["<details>", "<summary>\(Self.text(version.title))</summary>", ""]
+            let minutes = versions.filter { $0.kind == .minutes }
+            for (index, version) in minutes.enumerated() where version.id != primary {
+                let status = index + 1 == minutes.count ? "最新" : "历史"
+                let review = version.unreviewedCount > 0 ? " · 待核对" : ""
+                lines += ["<details>", "<summary>版本 \(index + 1) · \(status)\(review) · \(Self.text(version.title))</summary>", ""]
                 lines += Self.body(version, options: options) + ["", "</details>", ""]
             }
         }

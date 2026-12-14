@@ -547,6 +547,7 @@ struct SettingsView: View {
 
     private func setup(_ title: String, _ repair: MeetingSetupRepair) -> some View {
         Button(title) { modal = .setup(repair) }
+            .accessibilityLabel("\(title) \(repair.title)")
     }
 
     private func preference<Value>(_ key: WritableKeyPath<TranscriptionSettings, Value>) -> Binding<Value> {

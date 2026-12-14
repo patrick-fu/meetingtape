@@ -32,17 +32,16 @@ struct MinutesDocument {
         init(id: Int, line: String, taskSection: Bool) {
             self.id = id
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            bulleted = trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ")
-            quote = trimmed.hasPrefix("> ")
-            let content = bulleted || quote ? String(trimmed.dropFirst(2)) : trimmed
-            let checked = content.hasPrefix("[x] ") || content.hasPrefix("[X] ")
-            let checkbox = bulleted && (checked || content.hasPrefix("[ ] "))
-            isTask = !quote && (checkbox || (taskSection && bulleted))
-            completed = checkbox && checked
-            let raw = checkbox ? String(content.dropFirst(4)) : content
+            let item = MinutesListLine(trimmed, taskSection: taskSection)
+            bulleted = !item.marker.isEmpty
+            quote = trimmed.hasPrefix(">")
+            let raw = quote ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces) : item.text
             references = MeetingMinutesVersion.citationIndices(in: raw)
             let unlinked = raw.replacingOccurrences(of: #"\[[^\]\n]+\]\(#minutes-ref-[1-9][0-9]*\)"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespaces)
+            isTask = !quote && !trimmed.hasPrefix("#") && !unlinked.isEmpty
+                && (taskSection || (bulleted && item.checked != nil))
+            completed = isTask && item.checked == true
             if isTask, let marker = unlinked.range(of: #"；(?:负责人|期限)：|; (?:Owner|Due): "#, options: .regularExpression) {
                 text = String(unlinked[..<marker.lowerBound])
                 metadata = String(unlinked[marker.lowerBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "；; "))
@@ -68,7 +67,7 @@ struct MinutesDocument {
                 switch title.lowercased() {
                 case "概览", "会议摘要", "overview": kind = .overview; heading = title == "概览" ? "会议摘要" : title
                 case "决策", "关键决策", "decisions": kind = .decisions; heading = title == "决策" ? "关键决策" : title
-                case "待办", "待办事项", "action items": kind = .tasks; heading = title == "待办" ? "待办事项" : title
+                case _ where MinutesListLine.isTaskHeading(title): kind = .tasks; heading = title == "待办" ? "待办事项" : title
                 default: kind = .other; heading = title
                 }
                 section = Section(id: index, heading: heading, kind: kind)
@@ -84,11 +83,10 @@ struct MinutesDocument {
         guard sections.contains(where: { $0.rows.contains(where: { $0.id == id && $0.isTask }) }) else { return nil }
         var updated = lines
         let line = updated[id]
-        let start = line.firstIndex(where: { !$0.isWhitespace }) ?? line.endIndex
-        let markerEnd = line.index(start, offsetBy: 2)
-        let content = line[markerEnd...]
-        let hasCheckbox = ["[x] ", "[X] ", "[ ] "].contains(where: { content.hasPrefix($0) })
-        updated[id] = String(line[..<markerEnd]) + (completed ? "[x] " : "[ ] ") + content.dropFirst(hasCheckbox ? 4 : 0)
+        let item = MinutesListLine(line, taskSection: true)
+        let marker = item.marker.isEmpty ? "- " : item.marker
+        let indent = String(line.prefix(while: \.isWhitespace))
+        updated[id] = indent + marker + (completed ? "[x] " : "[ ] ") + item.text
         return updated.joined(separator: "\n")
     }
 }
