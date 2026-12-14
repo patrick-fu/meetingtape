@@ -1,5 +1,14 @@
 # Change Log
 
+## v0.4.6 — 2026-12-14
+
+- Improve desktop scrolling and search responsiveness by isolating library, detail, and transcription observation state, caching filtered sidebar rows and date formatting, off-loading transcript comparison and segment lookup to background tasks, and precomputing detail row rendering.\
+  优化桌面端滚动与搜索响应性能：拆分资料库、详情页与转写的可观察状态以收敛重绘范围，缓存侧边栏筛选排序结果与日期格式化，将转写对照索引与检索迁至后台线程，并预计算详情行渲染结果。
+- Harden playback synchronization and live transcription updates by coalescing progress ticks, guarding stale EOF callbacks and pause state, and preserving active scroll expansion state across external or CLI-driven transcript refreshes.\
+  加固音频播放与转写状态的同步可靠性：合并播放进度刷新、拦截过期结束回调并同步暂停位置，同时在外部或 CLI 刷新转写结果时正确同步当前视图并保留无关的阅读状态。
+- Isolate application storage paths cleanly across tests and subprocess transcription helpers so automated unit, UI, and end-to-end suites never touch real user library data.\
+  完整隔离测试与转写子进程的应用存储路径，确保单元、界面与端到端测试套件在独立临时目录运行，不再触碰真实用户资料库数据。
+
 ## v0.4.5 — 2026-12-10
 
 - Decouple interrupted recording recovery from starting new recordings: historical or background recovery now runs automatically at low QoS in the background with sidebar progress and retry/dismiss cards, while zero-frame empty recovery directories are cleaned safely without blocking.\
