@@ -29,3 +29,8 @@ Date: 2026-12-14
 | --- | ---: | --- |
 | `MeetingTape-0.4.6-arm64.dmg` | 9217425 | `962847e7ca2c46beb0b116b23c567c4ce30e8b28234e42315a14188debb34f3d` |
 | `MeetingTape-0.4.6-cli-arm64.tar.gz` | 1597458 | `a85659bbf1634e176c9c1341109fa9e8079f667ba7daa0938aa903e98d0f12d3` |
+
+## Release Download & Sparkle Feed Verification
+
+- GitHub Release `v0.4.6`: anonymous `curl -fSL` downloads of `MeetingTape-0.4.6-arm64.dmg`, `MeetingTape-0.4.6-cli-arm64.tar.gz`, and `SHA256SUMS.txt` match local artifact SHA-256 hashes byte-for-byte; `shasum -a 256 -c SHA256SUMS.txt` passed, `xcrun stapler validate` passed, and `spctl -a -vv -t open --context context:primary-signature` accepted the downloaded DMG.
+- `docs/appcast.xml`: generated and verified by `python3 scripts/update-appcast.py 0.4.6` (`sparkle:version=15`, `sparkle:shortVersionString=0.4.6`, `length=9217425`) and matches `.build/distribution/0.4.6/appcast.xml` byte-for-byte.
