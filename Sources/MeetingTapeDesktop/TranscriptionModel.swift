@@ -636,8 +636,8 @@ final class TranscriptionModel {
 
         for task in tasks {
             if let sessionID = task.sessionID {
-                if bySession[sessionID] == nil {
-                    bySession[sessionID] = task
+                if bySession[sessionID.lowercased()] == nil {
+                    bySession[sessionID.lowercased()] = task
                 }
                 touchedSessions.insert(sessionID)
             }
@@ -663,10 +663,20 @@ final class TranscriptionModel {
         taskLookupRevision &+= 1
     }
 
+    func task(for item: RecordingItem) -> TranscriptionTask? {
+        let current = task(for: item.id, sessionID: item.snapshot.sessionID)
+        if let current, item.owns(current), item.legacyTaskIDs == nil { return current }
+        if current == nil && item.legacyTaskIDs == nil { return nil }
+        return tasks.first(where: item.owns)
+    }
+
     func task(for path: String, sessionID: String? = nil) -> TranscriptionTask? {
         _ = taskLookupRevision
-        let pathMatch = tasksByCanonicalPath[canonicalPath(for: path)]
-        let sessionMatch = sessionID.flatMap { tasksBySessionID[$0] }
+        let pathMatch = tasksByCanonicalPath[canonicalPath(for: path)].flatMap { task -> TranscriptionTask? in
+            if let owner = task.sessionID, let sessionID, owner.caseInsensitiveCompare(sessionID) != .orderedSame { return nil }
+            return task
+        }
+        let sessionMatch = sessionID.flatMap { tasksBySessionID[$0.lowercased()] }
         switch (pathMatch, sessionMatch) {
         case let (p?, s?):
             if p.id == s.id { return p }
@@ -850,5 +860,12 @@ final class TranscriptionModel {
     private func refreshAfterOperation() async {
         while polling { await withCheckedContinuation { pollingWaiters.append($0) } }
         await refresh(duringOperation: true)
+    }
+}
+
+extension RecordingItem {
+    func owns(_ task: TranscriptionTask) -> Bool {
+        if let session = task.sessionID { return session.caseInsensitiveCompare(snapshot.sessionID) == .orderedSame }
+        return task.inputPath == id || legacyTaskIDs?.contains(task.id) == true
     }
 }

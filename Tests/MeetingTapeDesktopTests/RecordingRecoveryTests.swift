@@ -132,7 +132,7 @@ func historicalFailedRecoveryRunsInBackgroundWithoutBlockingStartOrHijackingLive
         hostWatchEnvironment: ["MEETINGTAPE_STATE_DIR": stateDir.path],
         runRecordingCommand: harness.run
     )
-    model.records = [RecordingItem(snapshot: existingSnap, title: "已有录音")]
+    model.records = [RecordingItem(snapshot: existingSnap, title: "已有录音 existing", starred: true)]
     model.select(existingAudio.path)
     model.query = "existing"
     model.filter = "starred"
@@ -1516,6 +1516,8 @@ func checkingAlertReconcilesWhenRealStatusReturnsNilOrSwitchesSession() async th
 
     await modelA.refreshLibrary()
     modelA.select(existingAudio.path)
+    modelA.rename(existingAudio.path, to: "keep-me")
+    modelA.toggleStar(existingAudio.path)
     modelA.filter = "starred"
     modelA.query = "keep-me"
     modelA.snapshot = activeSnapA
@@ -1710,6 +1712,8 @@ func checkingAlertReconcilesWhenRealStatusReturnsNilOrSwitchesSession() async th
     )
     await modelD.refreshLibrary()
     modelD.select(existingAudio.path)
+    modelD.rename(existingAudio.path, to: "keep-me")
+    modelD.toggleStar(existingAudio.path)
     modelD.filter = "starred"
     modelD.query = "keep-me"
     modelD.snapshot = activeSnapD

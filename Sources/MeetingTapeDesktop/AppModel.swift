@@ -152,27 +152,9 @@ enum RecoveryConcurrencyPolicy: Equatable, Sendable {
 }
 
 @Observable @MainActor
-final class PlaybackState {
-    var waveform = Waveform()
-    var playing = false
-    var seconds = 0.0
-    var duration = 0.0
-}
-
-private final class PlaybackAudioDelegate: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
-    var onFinish: (@MainActor (ObjectIdentifier) -> Void)?
-
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        let callback = onFinish
-        let playerID = ObjectIdentifier(player)
-        Task { @MainActor in callback?(playerID) }
-    }
-}
-
-@Observable @MainActor
 final class AppModel {
     let library = LibraryStore()
-    let playback = PlaybackState()
+    let playback = ReviewPlayback()
     let detailState = DetailSessionStore()
 
     var records: [RecordingItem] {
@@ -183,6 +165,7 @@ final class AppModel {
         get { library.selectedID }
         set { library.selectedID = newValue }
     }
+    var selectionToken: UUID? { library.selectionToken }
     var query: String {
         get { library.query }
         set { library.query = newValue }
@@ -199,7 +182,10 @@ final class AppModel {
     var snapshot: SessionSnapshot? {
         didSet {
             let nextActive = snapshot.map { Self.isLiveState($0.state) } ?? false
-            if isRecordingActive != nextActive { isRecordingActive = nextActive }
+            if isRecordingActive != nextActive {
+                isRecordingActive = nextActive
+                if nextActive { playback.stop() }
+            }
             notifyUpdateBusyIfChanged()
         }
     }
@@ -240,7 +226,15 @@ final class AppModel {
         get { playback.duration }
         set { playback.duration = newValue }
     }
-    var isPlaybackTimerActive: Bool { playbackTask != nil }
+    var playbackRate: Float {
+        get { playback.rate }
+        set { playback.rate = newValue }
+    }
+    var playbackError: String? {
+        get { playback.error }
+        set { playback.error = newValue }
+    }
+    var isPlaybackTimerActive: Bool { playback.isTimerActive }
     var outputDirectory: String
     var keepRaw: Bool
     var showingOnboarding = false
@@ -261,7 +255,7 @@ final class AppModel {
     @ObservationIgnored lazy var settingsPreferences = SettingsPreferences(transcription: transcription)
     let onboardingPlayback = OnboardingPlayback()
     let liveCaptions: LiveCaptionModel
-    @ObservationIgnored private let files: LibraryFiles
+    @ObservationIgnored let files: LibraryFiles
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let hostWatchEnvironment: [String: String]
     @ObservationIgnored private let activePollInterval: Duration
@@ -269,7 +263,6 @@ final class AppModel {
     @ObservationIgnored let recoveryConcurrencyPolicy: RecoveryConcurrencyPolicy
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryWorkerTask: Task<Void, Never>?
-    @ObservationIgnored private nonisolated(unsafe) var waveformTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var activePollTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var idleFallbackTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var watcherDebounceTask: Task<Void, Never>?
@@ -277,10 +270,7 @@ final class AppModel {
     @ObservationIgnored private var busyObserversBound = false
     @ObservationIgnored private var lastReportedUpdateBusy: Bool?
     @ObservationIgnored private var monitoringStarted = false
-    @ObservationIgnored private var shuttingDown = false
-    @ObservationIgnored private var player: AVAudioPlayer?
-    @ObservationIgnored private var playbackDelegate: PlaybackAudioDelegate?
-    @ObservationIgnored private nonisolated(unsafe) var playbackTask: Task<Void, Never>?
+    private(set) var shuttingDown = false
     @ObservationIgnored private var polling = false
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var libraryLoaded = false
@@ -331,6 +321,7 @@ final class AppModel {
         outputDirectory = defaults.string(forKey: "outputDirectory")
             ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape").path
         keepRaw = defaults.bool(forKey: "keepRaw")
+        library.onSelectionChange = { [weak playback] item, token in playback?.bind(item, token: token) }
         migrateLegacyRecoveryPreferences()
         self.transcription.onStateChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
         self.liveCaptions.onInstallingLocalChange = { [weak self] in self?.notifyUpdateBusyIfChanged() }
@@ -338,8 +329,6 @@ final class AppModel {
     }
 
     deinit {
-        playbackTask?.cancel()
-        waveformTask?.cancel()
         activePollTask?.cancel()
         idleFallbackTask?.cancel()
         watcherDebounceTask?.cancel()
@@ -408,11 +397,11 @@ final class AppModel {
         bindBusyObservers()
         transcription.launch()
         Task {
-            do { records = try await files.load() }
+            do { library.replaceRecords(try await files.load(), autoSelectIfEmpty: false) }
             catch { libraryReadOnly = true; errorMessage = "无法读取资料库索引，原文件已保留。\n\(error.localizedDescription)" }
             await refreshLibrary()
             libraryLoaded = true
-            if selectedID == nil, let first = records.sorted(by: { $0.date > $1.date }).first { select(first.id) }
+            if selectedID == nil { library.select(nil) }
             monitoringStarted = true
             await poll()
             await scanPendingRecoveries()
@@ -528,8 +517,16 @@ final class AppModel {
     }
 
     @discardableResult func flush(preserveTranslations: Bool = false) async -> Bool {
+        guard minutes.savingSessions.isEmpty else {
+            errorMessage = "正在保存会议文稿，请在保存完成后退出。"
+            return false
+        }
         shuttingDown = true
         onboardingPlayback.stop()
+        guard await detailState.flushDrafts() else {
+            resumeAfterCancelledExit()
+            return false
+        }
         await recoveryWorkerTask?.value
         await saveTask?.value
         _ = minutes.prepareForExit(preserve: preserveTranslations)
@@ -537,7 +534,8 @@ final class AppModel {
         let minutesSaved = await minutes.finish(preserve: preserveTranslations)
         if !captionsSaved { errorMessage = liveCaptions.message; onChange?() }
         if !minutesSaved { errorMessage = "纪要执行记录未能保存，请重试后退出。"; onChange?() }
-        let saved = captionsSaved && minutesSaved
+        let draftsSaved = await detailState.flushDrafts()
+        let saved = captionsSaved && minutesSaved && draftsSaved && minutes.savingSessions.isEmpty
         if !saved { resumeAfterCancelledExit() }
         return saved
     }
@@ -553,18 +551,18 @@ final class AppModel {
         do {
             let snapshots = try await files.discover(in: directories)
             let existingIDs = Set(records.map(\.id))
+            let knownSessions = Set(records.map { $0.snapshot.sessionID })
             var discovered: [RecordingItem] = []
             var seenIDs = existingIDs
             for value in snapshots {
-                guard let path = value.outputPath, seenIDs.insert(path).inserted else { continue }
+                guard let path = value.outputPath, !knownSessions.contains(value.sessionID), seenIDs.insert(path).inserted else { continue }
                 discovered.append(RecordingItem(snapshot: value, title: defaultTitle(for: value)))
             }
-            library.appendMissing(discovered)
+            library.appendMissing(discovered, autoSelectIfEmpty: autoSelectIfEmpty)
             if let alert = interruptedAlert, alert.disposition == .checking,
                records.contains(where: { $0.snapshot.sessionID == alert.sessionID }) {
                 resolveCheckingInterruptedAlert(for: alert.sessionID)
             }
-            if autoSelectIfEmpty, selectedID == nil, let first = records.sorted(by: { $0.date > $1.date }).first { select(first.id) }
             persist()
         } catch { errorMessage = "无法读取录音文件夹：\(error.localizedDescription)" }
     }
@@ -624,7 +622,6 @@ final class AppModel {
                 }
                 liveCaptions.observe(current)
                 rememberDirectory(URL(fileURLWithPath: current.recoveryPath).deletingLastPathComponent().path)
-                stopPlayback()
                 let level = max(current.systemLevel ?? 0, current.microphoneLevel ?? 0)
                 liveLevels.removeFirst(); liveLevels.append(meterHeight(level))
             } else if previous == nil, raw == nil {
@@ -1409,7 +1406,7 @@ final class AppModel {
         onboardingPlayback.stop()
         revision += 1; operation = "正在准备录音"; errorMessage = nil; savedMessage = nil
         interruptedAlert = nil
-        stopPlayback(); panelExpanded = false; onChange?()
+        playback.stop(); panelExpanded = false; onChange?()
         let destination = outputDirectory
         let raw = keepRaw
         Task {
@@ -1433,7 +1430,7 @@ final class AppModel {
 
     func showOnboarding() {
         guard canStart else { return }
-        stopPlayback()
+        playback.stop()
         showingOnboarding = true
     }
 
@@ -1480,7 +1477,7 @@ final class AppModel {
     private func acceptRecovered(_ value: SessionSnapshot, title: String) throws {
         let path = try validateCompletedOutput(value)
         if !records.contains(where: { $0.id == path }) {
-            records.append(RecordingItem(snapshot: value, title: title))
+            library.appendMissing([RecordingItem(snapshot: value, title: title)], autoSelectIfEmpty: false)
             persist()
         }
         resolveCheckingInterruptedAlert(for: value.sessionID, recoveryPath: value.recoveryPath)
@@ -1504,13 +1501,13 @@ final class AppModel {
         return path
     }
 
-    private func allRecordingDirectories() -> [String] {
+    func allRecordingDirectories() -> [String] {
         var directories = defaults.stringArray(forKey: "recordingDirectories") ?? []
         directories.append(outputDirectory)
         return Array(Set(directories))
     }
 
-    private func rememberDirectory(_ path: String) {
+    func rememberDirectory(_ path: String) {
         var directories = defaults.stringArray(forKey: "recordingDirectories") ?? []
         guard !directories.contains(path) else { return }
         directories.append(path); defaults.set(directories, forKey: "recordingDirectories")
@@ -1621,21 +1618,11 @@ final class AppModel {
     }
 
     func select(_ id: String) {
-        guard id != selectedID else { return }
-        stopPlayback(); selectedID = id; waveform = Waveform()
-        waveformTask?.cancel()
-        guard let item = selected else { return }
-        let url = item.url
-        waveformTask = Task {
-            do {
-                let result = try await Task.detached(priority: .utility) { try Waveform.read(url) }.value
-                guard !Task.isCancelled, selectedID == id else { return }
-                waveform = result
-            } catch {
-                guard !Task.isCancelled, selectedID == id else { return }
-                errorMessage = "无法读取录音波形：\(error.localizedDescription)"
-            }
-        }
+        library.select(id)
+    }
+
+    func stepSelection(_ delta: Int) {
+        library.stepSelection(delta)
     }
 
     func rename(_ id: String, to title: String) {
@@ -1668,89 +1655,36 @@ final class AppModel {
 
     func setKeepRaw(_ value: Bool) { keepRaw = value; defaults.set(value, forKey: "keepRaw") }
 
-    private func ensurePlayer(for url: URL) throws -> AVAudioPlayer {
-        if let player { return player }
-        let created = try AVAudioPlayer(contentsOf: url)
-        let delegate = PlaybackAudioDelegate()
-        delegate.onFinish = { [weak self] finishedID in
-            guard let self, self.player.map(ObjectIdentifier.init) == finishedID else { return }
-            self.playbackTask?.cancel()
-            self.playbackTask = nil
-            let current = self.player?.currentTime ?? 0
-            if self.playbackSeconds != current { self.playbackSeconds = current }
-            if self.playing { self.playing = false }
-        }
-        created.delegate = delegate
-        playbackDelegate = delegate
-        player = created
-        playbackDuration = created.duration
-        return created
+    func togglePlayback() {
+        togglePlayback(selectionToken: selectionToken)
     }
 
-    func togglePlayback() {
-        if playing {
-            player?.pause()
-            let current = player?.currentTime ?? playbackSeconds
-            if playbackSeconds != current { playbackSeconds = current }
-            playbackTask?.cancel()
-            playbackTask = nil
-            playing = false
-            return
-        }
-        guard let item = selected, item.exists, !active, operation == nil else { return }
-        do {
-            let activePlayer = try ensurePlayer(for: item.url)
-            guard activePlayer.play() else { throw DesktopFailure(message: "无法播放这段录音。") }
-            playing = true
-            playbackTask?.cancel()
-            playbackTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(150))
-                    guard !Task.isCancelled, let self else { return }
-                    let current = self.player?.currentTime ?? 0
-                    let isPlaying = self.player?.isPlaying ?? false
-                    if self.playbackSeconds != current { self.playbackSeconds = current }
-                    if self.playing != isPlaying { self.playing = isPlaying }
-                    if !isPlaying {
-                        self.playbackTask = nil
-                        return
-                    }
-                }
-            }
-        } catch { errorMessage = error.localizedDescription }
+    func togglePlayback(selectionToken: UUID?) {
+        playback.toggle(allowed: !active && operation == nil, selectionToken: selectionToken)
     }
 
     func seek(_ value: Double) {
-        guard let player else { return }
-        player.currentTime = value
-        if playbackSeconds != value { playbackSeconds = value }
+        seek(value, selectionToken: selectionToken)
+    }
+
+    func seek(_ value: Double, selectionToken: UUID?) {
+        playback.seek(value, selectionToken: selectionToken)
     }
 
     func playSegment(_ value: Double) {
-        guard !active, operation == nil else { return }
-        if !playing { togglePlayback() }
-        guard playing else { return }
-        seek(min(max(0, value), playbackDuration))
+        playSegment(value, selectionToken: selectionToken)
+    }
+
+    func playSegment(_ value: Double, selectionToken: UUID?) {
+        playback.playSegment(value, allowed: !active && operation == nil, selectionToken: selectionToken)
     }
 
     func locateSegment(_ value: Double) {
-        guard let item = selected, item.exists, !active, operation == nil else { return }
-        do {
-            _ = try ensurePlayer(for: item.url)
-            player?.pause()
-            playbackTask?.cancel()
-            playbackTask = nil
-            if playing { playing = false }
-            seek(min(max(0, value), playbackDuration))
-        } catch { errorMessage = error.localizedDescription }
+        locateSegment(value, selectionToken: selectionToken)
     }
 
-    private func stopPlayback() {
-        playbackTask?.cancel(); playbackTask = nil
-        player?.delegate = nil; player?.stop(); player = nil; playbackDelegate = nil
-        if playing { playing = false }
-        if playbackSeconds != 0 { playbackSeconds = 0 }
-        if playbackDuration != 0 { playbackDuration = 0 }
+    func locateSegment(_ value: Double, selectionToken: UUID?) {
+        playback.locateSegment(value, allowed: !active && operation == nil, selectionToken: selectionToken)
     }
 
     func reveal(_ item: RecordingItem) { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
