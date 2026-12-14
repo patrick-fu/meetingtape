@@ -6,6 +6,28 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>MeetingTape</title>
         <item>
+            <title>0.5.0</title>
+            <pubDate>Tue, 15 Dec 2026 01:11:38 +0800</pubDate>
+            <link>https://patrick-fu.github.io/meetingtape/</link>
+            <sparkle:version>16</sparkle:version>
+            <sparkle:shortVersionString>0.5.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## v0.5.0 — 2026-12-15
+
+- Search recording titles, transcripts and meeting notes together. Filter by open action items, including plain lines and numbered lists under Action items. Restore removed recordings or reconnect missing audio without losing the meeting.\
+  在资料库中一起搜索标题、转写和纪要。按待办筛选时，也能找到「待办事项」下的普通段落和编号列表。移出的会议可以恢复，录音文件搬家后可以重新关联。
+- Keep drafts across meetings and restarts. Follow a citation to the original words, listen back, and save corrections as a new version. Markdown exports flag older drafts and identify other versions in the appendix.\
+  跨会议、重启后保留纪要草稿。从引文跳到原话回听，修订后另存新版本。导出 Markdown 时，旧稿会显示提醒，附录会标明各版来源和核对状态。
+- Choose local or cloud speech recognition during setup. Check what translation needs and see when automatic meeting notes still need a model. Settings now group recording, captions, transcription and export options by task.\
+  首次使用时可选择本地或云端语音识别，查看翻译所需的配置，并在自动纪要缺少模型时得到提醒。设置按录音、字幕、转写和导出等用途分区。
+- See which audio source was interrupted in the floating panel. Read bilingual captions with matching timestamps, review earlier lines, and return to the latest caption.\
+  悬浮窗会分开提示麦克风和系统音频中断。可按时间对照双语字幕，回看之前的内容，再回到最新一句。
+
+]]></description>
+            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.0/MeetingTape-0.5.0-arm64.dmg" length="10234111" type="application/octet-stream" sparkle:edSignature="6rBR6GV6dc10q1qlEMJPEaOdCJcONctgRv9WIVRAPLHjzenUieozY9qBoJCOQRfJ9bJUCNZ0EK9uQfaxJokgCw=="/>
+        </item>
+        <item>
             <title>0.4.6</title>
             <pubDate>Mon, 14 Dec 2026 10:58:35 +0800</pubDate>
             <link>https://patrick-fu.github.io/meetingtape/</link>
@@ -45,29 +67,9 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ]]></description>
             <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.5/MeetingTape-0.4.5-arm64.dmg" length="9032670" type="application/octet-stream" sparkle:edSignature="NSrV65SMPTYpMocJVGM54d3RAfXuD66dlMzior+7wV8yjzq01C9CUGJQuW7i1bh8iVAj40h9GIyaBhnB6n+uAg=="/>
         </item>
-        <item>
-            <title>0.4.4</title>
-            <pubDate>Wed, 09 Dec 2026 01:12:34 +0800</pubDate>
-            <link>https://patrick-fu.github.io/meetingtape/</link>
-            <sparkle:version>13</sparkle:version>
-            <sparkle:shortVersionString>0.4.4</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[## v0.4.4 — 2026-12-09
-
-- Eliminate live-caption storage write amplification during long recordings using an in-memory session cache, an append-only observation sidecar, throttled flushes, and multi-instance file-locked monotonic merging.\
-  通过会话内存缓存、追加式观测日志、节流落盘与多实例文件锁单调合并，消除长录音实时字幕的存储写放大问题。
-- Replace idle 500 ms Desktop CLI subprocess polling with in-process host transport, self-healing directory watchers, cached transcript and Keychain reads, and decoupled update checks so the idle app spawns zero subprocesses and avoids unnecessary CPU wakeups.\
-  将桌面端空闲时的 500 ms CLI 子进程轮询改为进程内宿主通信、自愈目录监听、转写结果与钥匙串状态缓存及解耦更新检测，空闲状态下不再拉起子进程并显著降低 CPU 唤醒。
-- Add `manifest.json` fast-path checks with incremental audio span validation and window-state diffing to reduce redundant disk and UI work.\
-  为音频读取增加 `manifest.json` 快速路径与增量片段校验，并为窗口同步增加状态比对，减少冗余磁盘与界面刷新。
-
-]]></description>
-            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.4/MeetingTape-0.4.4-arm64.dmg" length="8786010" type="application/octet-stream" sparkle:edSignature="5M7pOpYcvLlwbczOwI05L2FXts2ACFNxiWVA+14njSRpCtK1yZo7PaquW06giTrqbeiVNAtqQ9aYRRAuqXYLBA=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: F53LY13HMXQn2Puhn38VStOApdxvlrtZtCn0QSJzrQT/aJ+GzuGOqkbE7Ncxp7NjNKiafHDViJ8hV2DVwcMVBQ==
-length: 7141
+edSignature: Ik5aqA8T1qJU6X/SPsXdOkrMFtMdwSlroJLkLO+kOvZgJQKou0aoNKcFszGFvrqjlZeR8w77g5y71jLMmcDHDQ==
+length: 7584
 -->

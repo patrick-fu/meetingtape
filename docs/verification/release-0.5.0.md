@@ -20,3 +20,9 @@ The app reports 0.5.0 (16). The standalone CLI, CLI inside the disk image and em
 | --- | ---: | --- |
 | MeetingTape-0.5.0-arm64.dmg | 10234111 | `1ef35a3a624c198d88c3a69ae98fa5d6ce407cbed7adf1e2050f7fc6870f455f` |
 | MeetingTape-0.5.0-cli-arm64.tar.gz | 1634398 | `082af6b34ab43ef66702d26fa7cda153d855b457ed30977acc5c15e04f08683f` |
+
+## Published downloads and update feed
+
+The [v0.5.0 release](https://github.com/patrick-fu/meetingtape/releases/tag/v0.5.0) points to `2a3e012943af8c657aa5c9e2cacedaefb125ce60`. Anonymous downloads of both packages and the checksum file matched the local artifacts byte for byte. The downloaded image passed stapler and Gatekeeper validation, including the mounted app. The downloaded CLI passed the same 17 offline checks.
+
+The signed Sparkle feed for build 16 references the verified 10,234,111-byte disk image. Both feed and enclosure signatures passed verification. The previous item remains available for build 15.
