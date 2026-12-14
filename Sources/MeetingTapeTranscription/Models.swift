@@ -275,8 +275,8 @@ public enum TranscriptComparison {
             }
 
             let entries = bucket.entries
-            // Pad pruning bounds slightly so IEEE-754 rounding near 0.15 never skips a matching entry.
-            let upperLimit = max(segment.end, segment.start + 0.151)
+            // Pad pruning bounds so IEEE-754 rounding (including start >= 2^52) never skips a matching entry.
+            let upperLimit = max(segment.end, max(segment.start + 0.151, segment.start.nextUp))
             var low = 0
             var high = entries.count
             while low < high {
@@ -288,7 +288,7 @@ public enum TranscriptComparison {
                 }
             }
 
-            let lowerStartLimit = segment.start - 0.151
+            let lowerStartLimit = min(segment.start - 0.151, segment.start.nextDown)
             var matched: [Entry] = []
             var index = low - 1
             while index >= 0 {

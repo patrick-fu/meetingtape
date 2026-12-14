@@ -2,24 +2,34 @@ import MeetingTapeTranscription
 import SwiftUI
 
 struct MeetingMinutesView: View {
-    @ObservedObject var model: AppModel
+    var model: AppModel
     let item: RecordingItem
-    @ObservedObject private var minutes: MeetingMinutesModel
-    @ObservedObject private var transcription: TranscriptionModel
-    @ObservedObject private var captions: LiveCaptionModel
+    @Bindable var detail: DetailSessionEntry
+    private var minutes: MeetingMinutesModel
+    private var transcription: TranscriptionModel
+    private var captions: LiveCaptionModel
     @State private var versions: [MeetingMinutesVersion] = []
-    @State private var selectedID = ""
-    @State private var editing = false
-    @State private var draft = ""
     @State private var saving = false
     @State private var sourceChanged = false
     @State private var message: String?
     @State private var run: MinutesRun?
     @State private var citation: TranscriptCitation?
-    @State private var loadedSessionID: String?
 
-    init(model: AppModel, item: RecordingItem) {
-        self.model = model; self.item = item
+    private var selectedID: String {
+        get { detail.minutesSelectedVersionID }
+        nonmutating set { detail.minutesSelectedVersionID = newValue }
+    }
+    private var editing: Bool {
+        get { detail.minutesEditing }
+        nonmutating set { detail.minutesEditing = newValue }
+    }
+    private var draft: String {
+        get { detail.minutesDraft }
+        nonmutating set { detail.minutesDraft = newValue }
+    }
+
+    init(model: AppModel, item: RecordingItem, detail: DetailSessionEntry) {
+        self.model = model; self.item = item; self.detail = detail
         minutes = model.minutes; transcription = model.transcription; captions = model.liveCaptions
     }
 
@@ -54,7 +64,7 @@ struct MeetingMinutesView: View {
                         }.font(.system(size: 12))
                     }
                     if editing {
-                        TextEditor(text: $draft)
+                        TextEditor(text: $detail.minutesDraft)
                             .font(.system(size: 14, design: .monospaced)).frame(minHeight: 380)
                             .padding(8).background(.background, in: RoundedRectangle(cornerRadius: 8))
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
@@ -97,16 +107,19 @@ struct MeetingMinutesView: View {
                 }
             }.padding(24).frame(maxWidth: 960, alignment: .leading).frame(maxWidth: .infinity)
         }
-        .task(id: sessionID) {
-            guard loadedSessionID != sessionID else { return }
-            loadedSessionID = sessionID
-            selectedID = ""; editing = false; citation = nil
+        .task(id: "\(sessionID)-\(minutes.revision)") {
             reload()
         }
-        .onReceive(minutes.$revision) { _ in reload() }
-        .onReceive(transcription.$results) { _ in refreshSources() }
-        .onReceive(captions.$archiveRevision) { _ in refreshSources() }
-        .onChange(of: selectedID) { _, _ in citation = nil; refreshSources() }
+        .onChange(of: transcription.sessionVersion(for: sessionID, inputPath: item.url.path)) { _, _ in
+            refreshSources()
+        }
+        .onChange(of: captions.archiveRevision) { _, _ in
+            refreshSources()
+        }
+        .onChange(of: detail.minutesSelectedVersionID) { _, _ in
+            citation = nil
+            refreshSources()
+        }
         .popover(item: $citation) { value in
             MinutesCitationView(citation: value, onLocate: { model.locateSegment(value.start) }, onPlay: { model.playSegment(value.start) })
                 .padding(18).frame(width: 430)
@@ -118,7 +131,7 @@ struct MeetingMinutesView: View {
             Text("会议纪要").font(.system(size: 20, weight: .semibold))
             Spacer()
             if !versions.isEmpty {
-                Picker("版本", selection: $selectedID) {
+                Picker("版本", selection: $detail.minutesSelectedVersionID) {
                     ForEach(Array(versions.enumerated().reversed()), id: \.element.id) { index, value in
                         Text("版本 \(index + 1) · \(value.createdAt.formatted(date: .abbreviated, time: .shortened))").tag(value.id)
                     }

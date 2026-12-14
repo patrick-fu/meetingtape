@@ -134,8 +134,8 @@ private final class CompactTailCache {
 }
 
 private struct RecordingPanelView: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var captions: LiveCaptionModel
+    @Bindable var model: AppModel
+    var captions: LiveCaptionModel
     @State private var following = true
     @State private var hasNewCaptions = false
     @State private var tailCache = CompactTailCache()

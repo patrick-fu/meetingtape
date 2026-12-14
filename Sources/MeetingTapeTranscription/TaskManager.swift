@@ -23,7 +23,7 @@ public enum TranscriptionManager {
         let lock = try TranscriptionLock(store.root.appendingPathComponent("enqueue.lock"), wait: true)
         defer { withExtendedLifetime(lock) {} }
         if let previous = try store.tasks().first(where: { $0.inputPath == path.path && $0.inputSHA256 == fingerprint && (automatic || ($0.runs.map(\.model) == chosen && $0.recognitionMode == recognitionMode && !$0.finished)) }) {
-            if !previous.finished { launch(previous.id) }; return previous
+            if !previous.finished { launch(previous.id, storeRoot: store.root) }; return previous
         }
         for model in chosen where model.local {
             guard settings.installations[model.rawValue]?.available == true else { throw TranscriptionFailure("请先在设置中安装或配置 \(model.name)。") }
@@ -37,7 +37,7 @@ public enum TranscriptionManager {
         for index in task.runs.indices { for source in task.runs[index].sources.indices { task.runs[index].sources[source].queuedAt = task.createdAt } }
         try TranscriptionStore.directory(store.taskDirectory(task.id))
         try store.save(task)
-        launch(task.id)
+        launch(task.id, storeRoot: store.root)
         return task
     }
 
@@ -48,6 +48,7 @@ public enum TranscriptionManager {
             let settings = try store.settings()
             guard settings.automatic, let executable = TranscriptionHelper.executableURL() else { return }
             let process = Process(); process.executableURL = executable
+            if let env = AppStoragePaths.subprocessEnvironment(transcriptionRoot: store.root) { process.environment = env }
             process.arguments = ["__automatic", output, snapshot.sessionID, settings.models.map(\.rawValue).joined(separator: ",")]
             process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
             try process.run()
@@ -110,13 +111,14 @@ public enum TranscriptionManager {
             task.lastLaunchAt = ISO8601DateFormatter().string(from: Date())
             try store.save(task)
         }
-        if launchWorker { launch(id) }
+        if launchWorker { launch(id, storeRoot: store.root) }
         return try store.task(id)
     }
 
-    public static func launch(_ id: String) {
+    public static func launch(_ id: String, storeRoot: URL? = nil) {
         guard let executable = TranscriptionHelper.executableURL() else { return }
         let process = Process(); process.executableURL = executable
+        if let env = AppStoragePaths.subprocessEnvironment(transcriptionRoot: storeRoot) { process.environment = env }
         process.arguments = ["__transcribe", id]
         process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         try? process.run()

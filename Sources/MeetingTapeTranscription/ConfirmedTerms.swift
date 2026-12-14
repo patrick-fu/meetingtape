@@ -1,3 +1,4 @@
+import MeetingTapeCore
 import Foundation
 import Darwin
 
@@ -66,9 +67,7 @@ public actor ConfirmedTermStore {
     private static let maxBytes = 4 * 1_048_576
 
     public init(directory: URL? = nil) {
-        let library = ProcessInfo.processInfo.environment["MEETINGTAPE_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape")
-        self.directory = directory ?? library.appendingPathComponent("ConfirmedTerms")
+        self.directory = directory ?? AppStoragePaths.defaultLibraryDirectory().appendingPathComponent("ConfirmedTerms")
     }
 
     public nonisolated func load(scope: ConfirmedTermScope) throws -> [ConfirmedTerm] {

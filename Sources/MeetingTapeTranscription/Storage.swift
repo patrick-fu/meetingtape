@@ -1,3 +1,4 @@
+import MeetingTapeCore
 import AVFoundation
 import CryptoKit
 import Darwin
@@ -50,8 +51,7 @@ public final class TranscriptionLock {
 public struct TranscriptionStore: Sendable {
     public let root: URL
     public init(root: URL? = nil) throws {
-        self.root = root ?? ProcessInfo.processInfo.environment["MEETINGTAPE_TRANSCRIPTION_DIR"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape/transcription")
+        self.root = root ?? AppStoragePaths.defaultTranscriptionDirectory()
         try Self.directory(self.root)
         try Self.directory(self.root.appendingPathComponent("tasks"))
     }

@@ -404,3 +404,21 @@ func downsampledTailCompletesWithoutLosingFirstChunk(sampleRate: Int, tailFrames
     }.map(\.id))
     #expect(differing == expectedDiffering)
 }
+
+
+@Test func comparisonIndexMatchesLinearScanAtLargeFiniteTimestamps() {
+    let huge = Double(1 << 52)
+    let other = TranscriptResult(
+        model: .moss,
+        revision: "huge",
+        segments: [
+            TranscriptSegment(id: 1, start: huge, end: huge, text: "Exact huge boundary", source: .system),
+            TranscriptSegment(id: 2, start: huge + 2.0, end: huge + 3.0, text: "After huge", source: .system),
+        ]
+    )
+    let index = TranscriptComparison.Index(result: other)
+    let query = TranscriptSegment(id: 0, start: huge, end: huge, text: "Exact huge boundary", source: .system)
+    #expect(index.matching(query) == TranscriptComparison.matching(query, in: other))
+    #expect(index.matching(query).map(\.id) == [1])
+    #expect(!index.differs(from: query))
+}

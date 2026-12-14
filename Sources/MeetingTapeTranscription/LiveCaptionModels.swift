@@ -1,3 +1,4 @@
+import MeetingTapeCore
 import Darwin
 import Foundation
 
@@ -298,9 +299,7 @@ public actor LiveCaptionStore {
     }
 
     public init(directory: URL? = nil, flushInterval: Duration = .seconds(3)) {
-        let library = ProcessInfo.processInfo.environment["MEETINGTAPE_LIBRARY_DIR"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MeetingTape")
-        self.directory = directory ?? library.appendingPathComponent("LiveCaptions")
+        self.directory = directory ?? AppStoragePaths.defaultLibraryDirectory().appendingPathComponent("LiveCaptions")
         self.flushInterval = flushInterval
     }
 
