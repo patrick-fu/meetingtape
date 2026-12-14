@@ -14,487 +14,568 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 }
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, recording, models, captions, minutes, terms, storage, about
+    case general, recording, captions, post, minutes, models, terms, storage, about
     var id: Self { self }
+
     var name: String {
-        switch self { case .general: "通用"; case .recording: "录音"; case .models: "模型"; case .captions: "实时字幕"; case .minutes: "会议纪要"; case .terms: "术语"; case .storage: "存储与导出"; case .about: "关于" }
+        switch self {
+        case .general: "通用"
+        case .recording: "录音"
+        case .captions: "实时字幕"
+        case .post: "录后转写"
+        case .minutes: "会议纪要"
+        case .models: "模型与连接"
+        case .terms: "术语"
+        case .storage: "存储与导出"
+        case .about: "关于"
+        }
     }
+
     var symbol: String {
-        switch self { case .general: "desktopcomputer"; case .recording: "mic"; case .models: "square.3.layers.3d"; case .captions: "captions.bubble"; case .minutes: "note.text"; case .terms: "character.book.closed"; case .storage: "folder"; case .about: "info.circle" }
+        switch self {
+        case .general: "gearshape"
+        case .recording: "mic"
+        case .captions: "captions.bubble"
+        case .post: "waveform"
+        case .minutes: "sparkles"
+        case .models: "shippingbox"
+        case .terms: "book"
+        case .storage: "folder"
+        case .about: "info.circle"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .general, .about: .gray
+        case .recording: .red
+        case .captions: .indigo
+        case .post: .teal
+        case .minutes: .purple
+        case .models, .storage: .blue
+        case .terms: .orange
+        }
+    }
+
+    func matches(_ query: String) -> Bool {
+        let keywords: String
+        switch self {
+        case .general: keywords = "外观 引导 首次 字号 快捷键"
+        case .recording: keywords = "权限 音源 麦克风 系统音频 原始"
+        case .captions: keywords = "翻译 原文 译文 语言 置顶 悬浮窗 识别 字号"
+        case .post: keywords = "模型 自动 主稿 对照 音源 合并"
+        case .minutes: keywords = "API 地址 语言 生成 本地 云端"
+        case .models: keywords = "豆包 密钥 API 下载 安装 语言包 SenseVoice Qwen3 ASR MOSS"
+        case .terms: keywords = "词库 译名 别名"
+        case .storage: keywords = "文件夹 路径 导出 Markdown 恢复"
+        case .about: keywords = "版本 更新 GitHub"
+        }
+        return query.split(whereSeparator: \.isWhitespace).allSatisfy {
+            "\(name) \(keywords)".localizedCaseInsensitiveContains(String($0))
+        }
     }
 }
 
 @Observable @MainActor
 final class SettingsPreferences {
-    var draft = TranscriptionSettings()
-    private(set) var loaded = false
-    var dirty = false
-    var multipleModels = false
+    private let transcription: TranscriptionModel
+    private var pending: TranscriptionSettings?
+    private(set) var error: String?
 
-    init(transcription: TranscriptionModel) {
-        applyInventory(transcription.inventory)
-        transcription.onInventoryChange = { [weak self] inventory in
-            self?.applyInventory(inventory)
+    init(transcription: TranscriptionModel) { self.transcription = transcription }
+
+    var value: TranscriptionSettings { pending ?? transcription.inventory?.settings ?? TranscriptionSettings() }
+    var editable: Bool { pending == nil && transcription.inventory != nil && !transcription.busy && !transcription.updating }
+
+    func set<Value>(_ key: WritableKeyPath<TranscriptionSettings, Value>, to value: Value) {
+        guard editable else { return }
+        var next = self.value
+        next[keyPath: key] = value
+        guard next != self.value else { return }
+        error = nil
+        pending = next
+        transcription.save(next) { [weak self] passed in
+            guard let self else { return }
+            if !passed { error = transcription.message ?? "无法保存转写偏好，请重试。" }
+            pending = nil
         }
-    }
-
-    private func applyInventory(_ inventory: TranscriptionInventory?) {
-        guard let inventory, !dirty else { return }
-        let modelsChanged = !loaded || draft.models != inventory.settings.models
-        draft = inventory.settings; loaded = true
-        if modelsChanged { multipleModels = draft.models.count > 1 }
     }
 }
 
 struct SettingsView: View {
     @Bindable private var model: AppModel
-    private var transcription: TranscriptionModel
-    private var captions: LiveCaptionModel
     @ObservedObject private var updater: AppUpdater
-    private var preferences: SettingsPreferences
-    @AppStorage("appAppearance") private var appearance = AppAppearance.system
-    @AppStorage("exportIncludesVersions") private var exportIncludesVersions = false
-    private var section: SettingsSection {
-        get { onFinish == nil ? model.settingsSection : .models }
-        nonmutating set { model.settingsSection = newValue }
-    }
-    @State private var choosingPostModel = false
-    @State private var connecting = false
-    @State private var localModel: TranscriptModel?
-    @State private var languages = false
-    @State private var localLive = false
     private let onFinish: (() -> Void)?
+    @AppStorage("appAppearance") private var appearance = AppAppearance.system
+    @AppStorage(SettingsTextSize.bodyKey) private var bodySize = SettingsTextSize.standard
+    @AppStorage(SettingsTextSize.captionsKey) private var captionSize = SettingsTextSize.standard
+    @AppStorage(SettingsExportDefaults.versionsKey) private var exportVersions = false
+    @AppStorage(SettingsExportDefaults.termsKey) private var exportTerms = false
+    @AppStorage(SettingsExportDefaults.statisticsKey) private var exportStatistics = false
+    @State private var query = ""
+    @State private var modal: Modal?
+    @State private var senseVoice: MeetingSetupStatus = .checking
+    @State private var textModel: MeetingSetupStatus = .checking
+    @FocusState private var searching: Bool
+
+    private enum Modal: Hashable, Identifiable {
+        case setup(MeetingSetupRepair), recording, preview, libraryMaintenance
+        var id: Self { self }
+    }
 
     init(model: AppModel, updater: AppUpdater, onFinish: (() -> Void)? = nil) {
-        self.model = model; transcription = model.transcription; captions = model.liveCaptions; self.updater = updater
-        preferences = model.settingsPreferences
+        self.model = model
+        self.updater = updater
         self.onFinish = onFinish
     }
 
-    private var editable: Bool { preferences.loaded && !transcription.busy && !transcription.updating }
+    private var section: SettingsSection { onFinish == nil ? model.settingsSection : .models }
+    private var transcription: TranscriptionModel { model.transcription }
+    private var captions: LiveCaptionModel { model.liveCaptions }
+    private var preferences: SettingsPreferences { model.settingsPreferences }
+    private var matches: [SettingsSection] { SettingsSection.allCases.filter { $0.matches(query) } }
+    private var doubao: MeetingSetupStatus {
+        MeetingSetup.doubao(inventory: transcription.inventory, verified: transcription.fileConnectionVerified)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             if onFinish == nil { sidebar; Divider() }
             VStack(spacing: 0) {
+                header
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        HStack {
-                            Text(onFinish == nil ? section.name : "选择模型").font(.system(size: 24, weight: .semibold))
-                            Spacer()
-                            if let inventory = transcription.inventory {
-                                Label("\(inventory.memoryGiB) GB 内存", systemImage: "desktopcomputer").font(.system(size: 11)).foregroundStyle(.secondary)
-                            }
-                        }.padding(.bottom, 5)
+                    VStack(alignment: .leading, spacing: 18) {
                         switch section {
                         case .general: general
                         case .recording: recording
                         case .models: models
                         case .captions: subtitleSettings
-                        case .minutes: TextModelSettingsView()
+                        case .post: post
+                        case .minutes:
+                            TextModelSettingsView()
+                            SettingsGroup("专有名词") {
+                                SettingsRow("人名与术语", detail: "统一项目名称、别名和译名。") { navigate("管理词库", .terms) }
+                            }
                         case .terms:
                             ConfirmedTermsView(sessionID: nil)
-                            Text("豆包翻译使用已确认译名；Apple 本地翻译沿用系统结果。").font(.system(size: 11)).foregroundStyle(.secondary)
+                            Text("豆包翻译参考已确认译名，Apple 本地翻译采用系统结果。").font(.caption).foregroundStyle(.secondary)
                         case .storage: storage
                         case .about: about
                         }
-                    }.padding(30).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 28).padding(.bottom, 24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }.id(section)
+                if let onFinish {
+                    Divider()
+                    HStack { Spacer(); Button("进入资料库", action: onFinish).keyboardShortcut(.defaultAction) }
+                        .padding(18)
                 }
-                footer
             }.background(Color(nsColor: .textBackgroundColor))
         }
-        .frame(minWidth: onFinish == nil ? 800 : 0, minHeight: onFinish == nil ? 560 : 0)
+        .frame(minWidth: onFinish == nil ? 790 : 0, minHeight: onFinish == nil ? 540 : 0)
         .onChange(of: appearance) { _, value in value.apply() }
-        .sheet(isPresented: $connecting) { CloudConnectionSettingsView(model: transcription) }
-        .sheet(item: $localModel) { family in LocalModelSettingsView(model: transcription, family: family) }
-        .sheet(isPresented: $languages) {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("翻译语言包").font(.system(size: 18, weight: .semibold))
-                if #available(macOS 26, *) { LocalTranslationSetup(target: captions.targetLanguage).id(captions.targetLanguage) }
-                else { Text("本地实时翻译需要 macOS 26。").foregroundStyle(.secondary) }
-                HStack { Spacer(); Button("完成") { languages = false }.keyboardShortcut(.defaultAction) }
-            }.padding(26).frame(width: 430)
+        .onChange(of: section) { _, _ in modal = nil; refreshSetupStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshSetupStatus() }
+        .onAppear(perform: refreshSetupStatus)
+        .sheet(item: $modal, onDismiss: refreshSetupStatus) { modal in
+            switch modal {
+            case .setup(let repair): MeetingSetupSheet(model: model, repair: repair)
+            case .recording: MeetingSetupRecordingView(model: model)
+            case .libraryMaintenance: LibraryMaintenanceView(model: model)
+            case .preview:
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("悬浮窗预览").font(.title2.weight(.semibold))
+                    sample
+                    HStack { Spacer(); Button("关闭") { self.modal = nil }.keyboardShortcut(.cancelAction) }
+                }.padding(24).frame(width: 500)
+            }
         }
-        .sheet(isPresented: $localLive) { LocalLiveSettingsView(captions: captions) }
+    }
+
+    private var header: some View {
+        HStack {
+            Text(section.name).font(.system(size: 24, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Spacer()
+            if section == .models, let inventory = transcription.inventory {
+                Text("\(inventory.memoryGiB) GB 内存").font(.subheadline).foregroundStyle(.secondary)
+            }
+            if section == .captions {
+                Button { modal = .preview } label: { Label("预览悬浮窗", systemImage: "macwindow") }
+            }
+        }.padding(.horizontal, 28).padding(.top, onFinish == nil ? 36 : 18).padding(.bottom, 16)
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 38, height: 38)
-                Text("MeetingTape").font(.system(size: 14, weight: .semibold))
-            }.padding(.horizontal, 18).padding(.top, 22).padding(.bottom, 27)
-            ForEach(SettingsSection.allCases) { item in
-                Button { section = item } label: {
-                    Label(item.name, systemImage: item.symbol)
-                        .font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 11)
-                        .foregroundStyle(section == item ? Color.accentColor : Color.primary.opacity(0.75))
-                        .background(section == item ? Color.accentColor.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain).padding(.horizontal, 11).accessibilityAddTraits(section == item ? .isSelected : [])
+        VStack(alignment: .leading, spacing: 12) {
+            Text("设置").font(.headline).padding(.leading, 10).padding(.top, 40)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("查找设置", text: $query).textFieldStyle(.plain).focused($searching)
+                    .accessibilityLabel("查找设置")
+                    .onSubmit { if let first = matches.first { model.settingsSection = first; searching = false } }
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除设置搜索")
+                }
             }
-            Spacer()
-        }.frame(width: 190).background(Color(nsColor: .windowBackgroundColor))
+            .padding(7).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(matches) { item in
+                        if query.isEmpty && (item == .models || item == .about) { Divider().padding(.vertical, 4) }
+                        Button { model.settingsSection = item } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: item.symbol).font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.white).frame(width: 23, height: 23)
+                                    .background(item.color, in: RoundedRectangle(cornerRadius: 6))
+                                Text(item.name).font(.body.weight(.medium))
+                            }
+                            .foregroundStyle(section == item ? Color.accentColor : .primary)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(section == item ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityAddTraits(section == item ? .isSelected : [])
+                    }
+                    if matches.isEmpty { Text("没有找到对应设置").font(.caption).foregroundStyle(.secondary).padding(8) }
+                }
+            }
+            Button { returnToLibrary() } label: { Label("返回资料库", systemImage: "chevron.left") }
+                .buttonStyle(.plain).foregroundStyle(.secondary).padding(.leading, 8).padding(.bottom, 14)
+        }.padding(.horizontal, 13).frame(width: 205).background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func returnToLibrary() {
+        NSApp.keyWindow?.close()
+        model.onOpenLibrary?()
     }
 
     private var general: some View {
-        group {
-            settingRow("外观") {
-                Picker("外观", selection: $appearance) { ForEach(AppAppearance.allCases) { Text($0.name).tag($0) } }.labelsHidden().pickerStyle(.segmented).frame(width: 255)
+        Group {
+            SettingsGroup("界面") {
+                SettingsRow("外观") {
+                    Picker("外观", selection: $appearance) { ForEach(AppAppearance.allCases) { Text($0.name).tag($0) } }
+                        .labelsHidden().pickerStyle(.segmented).frame(width: 240)
+                }
+                Divider()
+                SettingsRow("正文字号") { sizePicker("正文字号", selection: $bodySize) }
+                Divider()
+                SettingsRow("首次使用") {
+                    Button("查看引导") { model.showOnboarding(); returnToLibrary() }.disabled(!model.canStart)
+                }
             }
-            Divider()
-            settingRow("使用入门") {
-                Button("查看引导") { model.showOnboarding(); model.onOpenLibrary?() }.disabled(!model.canStart)
+            SettingsGroup("键盘快捷键") {
+                SettingsRow("打开资料库") { shortcut("⌘ 1") }
+                Divider()
+                SettingsRow("显示录音悬浮窗") { shortcut("⌘ 2") }
+                Divider()
+                SettingsRow("打开设置") { shortcut("⌘ 3 / ⌘ ,") }
+                Divider()
+                SettingsRow("搜索会议") { shortcut("⌘ F") }
             }
         }
     }
 
     private var recording: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            group {
-                settingRow("保存位置", detail: model.outputDirectory) { Button("更改…") { model.chooseDirectory() }.disabled(model.active || model.operation != nil) }
+        Group {
+            MeetingSetupPermissions()
+            SettingsGroup("录音文件") {
+                directoryRow
                 Divider()
-                settingRow("保留原始麦克风音轨") {
-                    Toggle("保留原始麦克风音轨", isOn: Binding(get: { model.keepRaw }, set: { model.setKeepRaw($0) })).labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(model.active || model.operation != nil)
-                }
-                Divider()
-                settingRow("音源识别", detail: preferences.draft.recognitionMode == .separate ? "系统音频与麦克风分别识别，保留来源" : "合并成一路识别，节省转写资源") {
-                    Picker("音源识别", selection: preference(\.recognitionMode)) {
-                        Text("分开转写").tag(RecognitionMode.separate); Text("合并转写").tag(RecognitionMode.merged)
-                    }.labelsHidden().frame(width: 150).disabled(!editable)
-                }
-                Divider()
-                settingRow("录音结束后自动转写") {
-                    Toggle("录音结束后自动转写", isOn: preference(\.automatic)).labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!editable)
+                SettingsRow("保留原始麦克风音轨", detail: "额外保存未经处理的麦克风声音。") {
+                    settingToggle("保留原始麦克风音轨", Binding(get: { model.keepRaw }, set: { model.setKeepRaw($0) }))
+                        .disabled(model.active || model.operation != nil)
                 }
             }
-            if preferences.draft.automatic && preferences.draft.models.contains(.doubao) {
-                Text("新录音保存完成后会上传至豆包，使用你的账户计费。").font(.system(size: 11)).foregroundStyle(.orange)
+            SettingsGroup("录音结束后") {
+                SettingsRow("转写与主稿") { navigate("设置录后转写", .post) }
+                Divider()
+                SettingsRow("会议纪要") { navigate("设置纪要", .minutes) }
             }
-            if let ignoredPath = model.latestIgnoredRecoveryPath { Button("查看已忽略的恢复材料") { model.revealRecovery(path: ignoredPath) } }
+            Button("检查音源并录音") { modal = .recording }.disabled(!model.canStart)
+        }
+    }
+
+    private var directoryRow: some View {
+        SettingsRow("保存位置", detail: model.outputDirectory, symbol: "folder") {
+            Button("更改…") { model.chooseDirectory() }.disabled(model.active || model.operation != nil)
         }
     }
 
     private var models: some View {
-        VStack(alignment: .leading, spacing: 23) {
-            group {
-                defaultRow("实时转写", symbol: "waveform", color: .indigo, detail: "录音时显示原文") {
-                    Menu {
-                        ForEach(LiveRecognitionProvider.allCases) { provider in
-                            Button(provider.name) { captions.setRecognitionProvider(provider) }
-                        }
-                        Divider()
-                        Button("配置本地字幕…") { localLive = true }
-                        Button("配置豆包连接…") { connecting = true }
-                    } label: { modelLabel(captions.recognitionProvider.name, ready: captions.recognitionProvider == .senseVoice ? (try? LocalLiveRuntime().installation()) != nil : transcription.inventory?.credentialConfigured == true) }.menuStyle(.borderlessButton).frame(width: 205)
+        Group {
+            SettingsGroup("本地语音模型") {
+                SettingsRow("SenseVoice", detail: "实时字幕 · 中文、英语、日语、韩语、粤语", symbol: "captions.bubble") {
+                    SettingsStatusLabel(status: senseVoice)
+                    setup(senseVoice.usable ? "管理…" : "安装…", .senseVoice)
                 }
-                Divider()
-                defaultRow("录后转写", symbol: "doc.text", color: .green, detail: "录音结束后生成完整稿件") {
-                    Button { choosingPostModel = true } label: {
-                        HStack { modelLabel(preferences.draft.models.map(\.name).joined(separator: " + "), ready: preferences.draft.models.allSatisfy(modelReady)); Image(systemName: "chevron.down").font(.system(size: 9)) }
-                    }.disabled(!editable).popover(isPresented: $choosingPostModel) { postModels }
-                }
-                HStack(spacing: 15) {
-                    Toggle("多模型对照", isOn: Binding(get: { preferences.multipleModels }, set: { value in
-                        preferences.multipleModels = value
-                        if !value, preferences.draft.models.count > 1 { preferences.draft.models = [preferences.draft.models[0]]; preferences.dirty = true }
-                    })).toggleStyle(.checkbox)
-                    if preferences.draft.models.count > 1 {
-                        Picker("主稿优先", selection: Binding(get: { preferences.draft.models.first ?? .qwen }, set: { value in
-                            preferences.draft.models.removeAll { $0 == value }; preferences.draft.models.insert(value, at: 0); preferences.dirty = true
-                        })) { ForEach(preferences.draft.models) { Text($0.name).tag($0) } }.frame(maxWidth: 220)
+                ForEach(TranscriptModel.allCases.filter(\.local)) { family in
+                    Divider()
+                    SettingsRow(family.name, detail: localStatus(family), symbol: "waveform") {
+                        let status = MeetingSetup.post(family, inventory: transcription.inventory)
+                        if status.usable { SettingsStatusLabel(status: status) }
+                        setup(status.usable ? "管理…" : "安装…", .post(family))
                     }
-                    Spacer(minLength: 0)
-                }.font(.system(size: 11)).padding(.leading, 49).padding(.bottom, 10).disabled(!editable)
-                Divider()
-                defaultRow("字幕翻译", symbol: "character.bubble", color: .orange, detail: "将字幕译成目标语言") {
-                    Picker("字幕翻译模型", selection: Binding(get: { captions.provider }, set: { captions.setProvider($0) })) {
-                        ForEach(SubtitleTranslationProvider.allCases) { Text($0.name).tag($0) }
-                    }.labelsHidden().frame(width: 205)
                 }
                 Divider()
-                defaultRow("会议纪要", symbol: "note.text", color: .purple, detail: "整理会议内容") {
-                    Button("配置模型…") { section = .minutes }
+                SettingsRow("Apple 本地翻译", detail: "使用系统语言包 · \(SubtitleLanguage.name(captions.targetLanguage))", symbol: "globe") {
+                    setup("管理语言…", .translation(captions.targetLanguage))
                 }
             }
-            HStack { Text("模型与连接").font(.system(size: 13, weight: .semibold)); Spacer(); Button("查找已有模型…") { transcription.discoverExisting() }.font(.system(size: 11)).disabled(transcription.updating) }
-            HStack(alignment: .top, spacing: 14) {
-                localModelsCard
-                cloudCard
+            SettingsGroup("连接") {
+                SettingsRow("豆包 · 火山引擎", detail: "实时识别、字幕翻译和录后转写", symbol: "bolt") {
+                    SettingsStatusLabel(status: doubao)
+                    setup("配置…", .doubao)
+                }
+                if onFinish == nil {
+                    Divider()
+                    SettingsRow("纪要模型", detail: textModel.label, symbol: "sparkles") { navigate("配置模型", .minutes) }
+                }
             }
-            group {
-                settingRow("Apple 本地翻译", detail: "使用系统语言包") { Button("管理语言…") { languages = true } }
-            }
-            if let error = transcription.inventory?.automaticError {
-                Text("上次自动转写未启动：\(error)").font(.system(size: 11)).foregroundStyle(.orange).textSelection(.enabled)
+            Button { transcription.discoverExisting() } label: { Label("查找已有模型…", systemImage: "folder") }
+                .disabled(transcription.busy || transcription.updating)
+            if let message = transcription.message {
+                Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
         }
     }
 
-    private var postModels: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            Text("录后转写模型").font(.system(size: 14, weight: .semibold))
-            ForEach(TranscriptModel.allCases) { family in
-                HStack(spacing: 12) {
-                    if preferences.multipleModels {
-                        Toggle(family.name, isOn: Binding(get: { preferences.draft.models.contains(family) }, set: { value in
-                            if value { preferences.draft.models.append(family) }
-                            else { preferences.draft.models.removeAll { $0 == family } }
-                            preferences.dirty = true
-                        })).toggleStyle(.checkbox).disabled((!modelReady(family) && !preferences.draft.models.contains(family)) || preferences.draft.models == [family])
-                    } else {
-                        Button {
-                            preferences.draft.models = [family]; preferences.dirty = true; choosingPostModel = false
-                        } label: { Label(family.name, systemImage: preferences.draft.models.contains(family) ? "checkmark.circle.fill" : "circle") }.buttonStyle(.plain).disabled(!modelReady(family))
-                    }
-                    Spacer()
-                    if !modelReady(family) {
-                        Button(family.local ? "安装…" : "配置…") {
-                            choosingPostModel = false
-                            if family.local { localModel = family } else { connecting = true }
-                        }.font(.system(size: 11))
-                    }
+    private var post: some View {
+        let models = preferences.value.models
+        let primary = models.first ?? .qwen
+        return Group {
+            SettingsGroup("转写方式") {
+                SettingsRow("录音结束后自动转写") { settingToggle("自动转写", preference(\.automatic)) }
+                Divider()
+                SettingsRow("音源识别", detail: preferences.value.recognitionMode == .separate ? "保留系统音频和麦克风的来源。" : "合并处理两路声音，减少资源占用。") {
+                    Picker("音源识别", selection: preference(\.recognitionMode)) {
+                        Text("分开转写").tag(RecognitionMode.separate)
+                        Text("合并转写").tag(RecognitionMode.merged)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 175)
                 }
+            }.disabled(!preferences.editable)
+            SettingsGroup("语音模型") {
+                SettingsRow("首选主稿") {
+                    readiness(MeetingSetup.post(primary, inventory: transcription.inventory))
+                    Picker("首选主稿", selection: Binding(get: { primary }, set: { selected in
+                        let alternatives = models.dropFirst().filter { $0 != selected }
+                        let previous = models.dropFirst().contains(selected) ? [primary] : []
+                        preferences.set(\.models, to: [selected] + previous + alternatives)
+                    })) {
+                        ForEach(TranscriptModel.allCases) { Text($0.name).tag($0) }
+                    }.labelsHidden().frame(width: 140).disabled(!preferences.editable)
+                }
+                Divider()
+                SettingsRow("多模型对照", detail: "为选中的模型保留独立稿件。") {
+                    Menu(models.count > 1 ? "已启用" : "选择对照模型") {
+                        ForEach(TranscriptModel.allCases.filter { $0 != primary }) { family in
+                            Toggle(family.name, isOn: Binding(get: { models.contains(family) }, set: { value in
+                                preferences.set(\.models, to: value ? models + [family] : models.filter { $0 != family })
+                            }))
+                        }
+                        if models.count > 1 {
+                            Divider()
+                            Button("关闭多模型对照") { preferences.set(\.models, to: [primary]) }
+                        }
+                    }.disabled(!preferences.editable)
+                }
+                ForEach(models.dropFirst(), id: \.self) { family in
+                    Divider()
+                    SettingsRow(family.name, detail: "对照稿") { readiness(MeetingSetup.post(family, inventory: transcription.inventory)) }
+                }
+                Divider()
+                SettingsRow("管理模型") { navigate("模型与连接", .models) }
             }
-            if preferences.multipleModels { Text("每个模型保留独立稿件。").font(.system(size: 11)).foregroundStyle(.secondary) }
-        }.padding(20).frame(width: 310).disabled(!editable)
-    }
-
-    private var localModelsCard: some View {
-        group {
-            Label("本地转写", systemImage: "desktopcomputer").font(.system(size: 13, weight: .semibold)).padding(.bottom, 12)
-            ForEach(TranscriptModel.allCases.filter(\.local)) { family in
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(family.name).font(.system(size: 12))
-                        Text(localStatus(family)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                    Spacer()
-                    Button(modelReady(family) ? "管理…" : "安装…") { localModel = family }.font(.system(size: 11))
-                }.padding(.vertical, 7)
+            if models.contains(.doubao) {
+                Text("使用豆包转写时会上传录音，按账户用量计费。").font(.caption).foregroundStyle(.secondary)
             }
-            Divider().padding(.vertical, 7)
-            if let inventory = transcription.inventory {
-                Text(inventory.localSupported ? "为这台 Mac 推荐 \(inventory.recommendedProfile == "standard" ? "标准 · 8-bit" : "节省内存 · 4-bit")" : "本地模型需 Apple Silicon 与至少 16 GB 内存")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-            } else { ProgressView().controlSize(.small) }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var cloudCard: some View {
-        group {
-            Label("豆包 · 火山引擎", systemImage: "cloud").font(.system(size: 13, weight: .semibold)).padding(.bottom, 12)
-            connectionStatus
-            Text("实时转写 / 录后转写 / 翻译").font(.system(size: 10)).foregroundStyle(.secondary).padding(.top, 7)
-            Text("自备 API Key，按账户用量计费").font(.system(size: 10)).foregroundStyle(.secondary).padding(.top, 6)
-            Divider().padding(.vertical, 9)
-            HStack { Spacer(); Button(transcription.inventory?.credentialConfigured == true ? "管理连接…" : "配置连接…") { connecting = true } }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var connectionStatus: some View {
-        Label(transcription.inventory?.credentialConfigured == true ? "已配置" : "未配置", systemImage: "circle.fill")
-            .font(.system(size: 11)).foregroundStyle(transcription.inventory?.credentialConfigured == true ? .green : .orange)
+            if let message = preferences.error {
+                Text(message).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            if let error = transcription.inventory?.automaticError {
+                Text("上次自动转写未启动：\(error)").font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+            }
+        }
     }
 
     private var subtitleSettings: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            group {
-                settingRow("语音识别模型") {
-                    Picker("语音识别模型", selection: Binding(get: { captions.recognitionProvider }, set: { captions.setRecognitionProvider($0) })) {
-                        ForEach(LiveRecognitionProvider.allCases) { Text($0.name).tag($0) }
-                    }.labelsHidden().frame(width: 205)
+        Group {
+            sample
+            SettingsGroup("语音识别") {
+                SettingsRow("显示原文") {
+                    settingToggle("显示原文", Binding(get: { captions.enabled }, set: { captions.setEnabled($0) }))
                 }
                 Divider()
-                settingRow("实时转写") { Toggle("实时转写", isOn: Binding(get: { captions.enabled }, set: { captions.setEnabled($0) })).labelsHidden().toggleStyle(.switch).controlSize(.small) }
+                SettingsRow("识别模型", detail: captions.recognitionProvider == .senseVoice ? "在本机处理，支持中英混合。" : "音频会发送给豆包，按账户用量计费。") {
+                    readiness(recognition)
+                    Picker("识别模型", selection: Binding(get: { captions.recognitionProvider }, set: { captions.setRecognitionProvider($0) })) {
+                        ForEach(LiveRecognitionProvider.allCases) { Text($0.name).tag($0) }
+                    }.labelsHidden().frame(width: 178)
+                }
+            }
+            SettingsGroup("字幕翻译") {
+                SettingsRow("显示译文") {
+                    settingToggle("显示译文", Binding(get: { captions.translationEnabled }, set: { captions.setTranslationEnabled($0) }))
+                }
                 Divider()
-                settingRow("字幕翻译") { Toggle("字幕翻译", isOn: Binding(get: { captions.translationEnabled }, set: { captions.setTranslationEnabled($0) })).labelsHidden().toggleStyle(.switch).controlSize(.small) }
-                Divider()
-                settingRow("目标语言", detail: "已经是目标语言时无需翻译") {
+                SettingsRow("目标语言", detail: "原文与目标语言相同时不重复显示。") {
                     Picker("目标语言", selection: Binding(get: { captions.targetLanguage }, set: { captions.setTargetLanguage($0) })) {
                         ForEach(SubtitleLanguage.identifiers, id: \.self) { Text(SubtitleLanguage.name($0)).tag($0) }
-                    }.labelsHidden().frame(width: 150)
+                    }.labelsHidden().frame(width: 130)
                 }
                 Divider()
-                settingRow("悬浮窗置顶") { Toggle("悬浮窗置顶", isOn: $model.panelPinned).labelsHidden().toggleStyle(.switch).controlSize(.small) }
+                SettingsRow("翻译方式", detail: captions.provider == .local ? "按语种准备 Apple 本地语言包。" : "发送字幕文字给豆包，需开通 volc.speech.mt。") {
+                    Picker("翻译方式", selection: Binding(get: { captions.provider }, set: { captions.setProvider($0) })) {
+                        ForEach(SubtitleTranslationProvider.allCases) { Text($0.name).tag($0) }
+                    }.labelsHidden().frame(width: 145)
+                    if captions.provider == .local { setup("语言包…", .translation(captions.targetLanguage)) }
+                    else { readiness(doubao) }
+                }
             }
-            if captions.recognitionProvider == .senseVoice { Button("配置本地字幕…") { localLive = true } }
-            if captions.anyEnabled, captions.recognitionProvider == .doubao { Text("实时语音识别会上传声音至豆包，使用你的账户计费。").font(.system(size: 11)).foregroundStyle(.orange) }
-            if captions.provider == .local {
-                if #available(macOS 26, *) { LocalTranslationSetup(target: captions.targetLanguage).id(captions.targetLanguage) }
-                else { Text("本地实时翻译需要 macOS 26，可在模型页选择豆包翻译。").font(.system(size: 11)).foregroundStyle(.secondary) }
-            } else { Text("文字翻译使用豆包，需开通 volc.speech.mt。").font(.system(size: 11)).foregroundStyle(.secondary) }
+            SettingsGroup("悬浮窗") {
+                SettingsRow("始终置顶") { settingToggle("悬浮窗置顶", $model.panelPinned) }
+                Divider()
+                SettingsRow("字幕字号") { sizePicker("字幕字号", selection: $captionSize) }
+            }
         }
     }
 
+    private var sample: some View {
+        let line = SettingsCaptionSample.lines[captions.targetLanguage] ?? SettingsCaptionSample.lines["zh-Hans"]!
+        let source = captions.targetLanguage == "en" ? SettingsCaptionSample.lines["zh-Hans"]! : SettingsCaptionSample.lines["en"]!
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("00:32", systemImage: "waveform").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer()
+                if model.panelPinned { Image(systemName: "pin.fill").foregroundStyle(Color.accentColor).accessibilityLabel("已置顶") }
+            }
+            if captions.enabled { Text(source).font(.system(size: 14 + captionSize.increase)) }
+            if captions.translationEnabled { Text(line).font(.system(size: 14 + captionSize.increase)).foregroundStyle(Color.accentColor) }
+            if !captions.anyEnabled { Text("原文和译文均已关闭").font(.callout).foregroundStyle(.secondary) }
+        }
+        .padding(14).frame(maxWidth: 400, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 22).padding(.vertical, 17)
+        .frame(maxWidth: .infinity)
+        .background { SettingsSampleBackground() }
+    }
+
     private var storage: some View {
-        group {
-            settingRow("录音文件", detail: model.outputDirectory) { Button("打开文件夹") { NSWorkspace.shared.open(URL(fileURLWithPath: model.outputDirectory)) } }
-            Divider()
-            settingRow("Markdown 默认附加其他版本") { Toggle("Markdown 默认附加其他版本", isOn: $exportIncludesVersions).labelsHidden().toggleStyle(.switch).controlSize(.small) }
-            Divider()
-            settingRow("运行明细", detail: "耗时与资源观测随稿件折叠附加") { Text("Markdown").font(.system(size: 11)).foregroundStyle(.secondary) }
+        Group {
+            SettingsGroup("录音与资料库") {
+                directoryRow
+                Divider()
+                SettingsRow("录音文件夹") {
+                    Button("打开文件夹") { NSWorkspace.shared.open(URL(fileURLWithPath: model.outputDirectory)) }
+                }
+                Divider()
+                SettingsRow("最近移出", detail: "\(model.records.filter { $0.removedAt != nil }.count) 场会议") {
+                    Button("查看…") { modal = .libraryMaintenance }
+                }
+                Divider()
+                SettingsRow("资料库恢复", detail: "扫描录音文件夹并恢复资料库索引。") {
+                    Button("检查与恢复…") { modal = .libraryMaintenance }
+                }
+                if let ignoredPath = model.latestIgnoredRecoveryPath {
+                    Divider()
+                    SettingsRow("已忽略的恢复材料") { Button("在 Finder 中查看") { model.revealRecovery(path: ignoredPath) } }
+                }
+            }
+            SettingsGroup("Markdown 导出默认项") {
+                SettingsRow("附加其他纪要版本") { settingToggle("附加其他纪要版本", $exportVersions) }
+                Divider()
+                SettingsRow("附加已确认术语") { settingToggle("附加已确认术语", $exportTerms) }
+                Divider()
+                SettingsRow("附加运行统计") { settingToggle("附加运行统计", $exportStatistics) }
+            }
         }
     }
 
     private var about: some View {
-        VStack(alignment: .leading, spacing: 23) {
-            HStack(spacing: 17) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 68, height: 68)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("MeetingTape").font(.system(size: 22, weight: .semibold))
+        Group {
+            HStack(spacing: 16) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 63, height: 63)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("MeetingTape").font(.title2.weight(.semibold))
                     Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")").foregroundStyle(.secondary)
                 }
-                Spacer()
-                Button("检查更新…") { updater.checkForUpdates(nil) }.disabled(!updater.canCheck)
-            }
-            group {
-                settingRow("自动更新") { Toggle("自动更新", isOn: Binding(get: { updater.automaticallyUpdates }, set: { updater.setAutomaticUpdates($0) })).labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!updater.available) }
+            }.padding(.bottom, 6)
+            SettingsGroup("软件更新") {
+                SettingsRow("自动更新") {
+                    settingToggle("自动更新", Binding(get: { updater.automaticallyUpdates }, set: { updater.setAutomaticUpdates($0) }))
+                        .disabled(!updater.available)
+                }
                 Divider()
-                settingRow("开源项目") { Link("GitHub ↗", destination: URL(string: "https://github.com/patrick-fu/meetingtape")!) }
+                SettingsRow("版本检查") { Button("检查更新…") { updater.checkForUpdates(nil) }.disabled(!updater.canCheck) }
+            }
+            SettingsGroup("项目") {
+                SettingsRow("开源仓库") { Link("GitHub ↗", destination: URL(string: "https://github.com/patrick-fu/meetingtape")!) }
+                Divider()
+                SettingsRow("本地数据") { navigate("查看存储位置", .storage) }
             }
         }
     }
 
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if let message = transcription.message {
-                HStack(alignment: .top) {
-                    Text(message).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(3)
-                    Spacer(minLength: 10)
-                    Button { transcription.message = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("关闭设置提示")
-                }
-            }
-            if preferences.dirty || transcription.busy || onFinish != nil {
-                HStack {
-                    if transcription.busy { ProgressView().controlSize(.small) }
-                    else if preferences.dirty { Text("有未保存的更改").font(.system(size: 11)).foregroundStyle(.secondary) }
-                    Spacer()
-                    if let onFinish {
-                        Button(preferences.dirty ? "保存并进入资料库" : "进入资料库") {
-                            if preferences.dirty { transcription.save(preferences.draft) { passed in if passed { preferences.dirty = false; onFinish() } } }
-                            else { onFinish() }
-                        }.keyboardShortcut(.defaultAction).disabled(transcription.busy || transcription.updating || (preferences.dirty && !editable))
-                    } else {
-                        Button("保存偏好") {
-                            transcription.save(preferences.draft) { passed in if passed { preferences.dirty = false } }
-                        }.keyboardShortcut("s", modifiers: .command).disabled(!preferences.dirty || !editable)
-                    }
-                }
-            }
-        }.padding(.horizontal, 28).padding(.vertical, preferences.dirty || transcription.busy || transcription.message != nil || onFinish != nil ? 14 : 0)
+    private var recognition: MeetingSetupStatus {
+        MeetingSetup.recognition(captions.recognitionProvider, inventory: transcription.inventory, senseVoice: senseVoice)
+    }
+
+    private func refreshSetupStatus() {
+        senseVoice = MeetingSetup.senseVoice()
+        if let settings = try? TextModelConfiguration().load() { textModel = MeetingSetup.minutes(settings) }
+        else { textModel = .unavailable("无法读取纪要配置") }
+    }
+
+    private func localStatus(_ family: TranscriptModel) -> String {
+        if let status = transcription.inventory?.installations.first(where: { $0.model == family }),
+           ["installing", "validating", "failed"].contains(status.state) { return status.message }
+        guard let installation = transcription.inventory?.settings.installations[family.rawValue], installation.available else {
+            return "录后转写 · 4-bit 或 8-bit"
+        }
+        return installation.profile == "standard" ? "录后转写 · 8-bit" : "录后转写 · 4-bit"
+    }
+
+    @ViewBuilder private func readiness(_ status: MeetingSetupStatus) -> some View {
+        if let repair = status.repair { setup(repair == .doubao ? "配置连接…" : "安装…", repair) }
+        else { SettingsStatusLabel(status: status) }
+    }
+
+    private func navigate(_ title: String, _ section: SettingsSection) -> some View {
+        Button { model.settingsSection = section } label: { Label(title, systemImage: "chevron.right").labelStyle(.titleAndIcon) }
+            .buttonStyle(.link)
+    }
+
+    private func setup(_ title: String, _ repair: MeetingSetupRepair) -> some View {
+        Button(title) { modal = .setup(repair) }
     }
 
     private func preference<Value>(_ key: WritableKeyPath<TranscriptionSettings, Value>) -> Binding<Value> {
-        Binding(get: { preferences.draft[keyPath: key] }, set: { preferences.draft[keyPath: key] = $0; preferences.dirty = true })
+        Binding(get: { preferences.value[keyPath: key] }, set: { preferences.set(key, to: $0) })
     }
-    private func modelReady(_ family: TranscriptModel) -> Bool {
-        family.local ? transcription.inventory?.settings.installations[family.rawValue]?.available == true : transcription.inventory?.credentialConfigured == true
+
+    private func settingToggle(_ title: String, _ binding: Binding<Bool>) -> some View {
+        Toggle(title, isOn: binding).labelsHidden().toggleStyle(.switch).controlSize(.small)
     }
-    private func localStatus(_ family: TranscriptModel) -> String {
-        if let status = transcription.inventory?.installations.first(where: { $0.model == family }), ["installing", "validating", "failed"].contains(status.state) { return status.message }
-        guard let installation = transcription.inventory?.settings.installations[family.rawValue], installation.available else { return "未安装" }
-        return installation.profile == "standard" ? "8-bit · 已就绪" : "4-bit · 已就绪"
+
+    private func sizePicker(_ title: String, selection: Binding<SettingsTextSize>) -> some View {
+        Picker(title, selection: selection) { ForEach(SettingsTextSize.allCases) { Text($0.title).tag($0) } }
+            .labelsHidden().pickerStyle(.segmented).frame(width: 169)
     }
-    private func modelLabel(_ title: String, ready: Bool) -> some View {
-        HStack(spacing: 7) { Circle().fill(ready ? .green.opacity(0.7) : .orange.opacity(0.75)).frame(width: 5, height: 5); Text(title).font(.system(size: 11)).lineLimit(2); Spacer(minLength: 0) }
-    }
-    private func defaultRow<Control: View>(_ title: String, symbol: String, color: Color, detail: String, @ViewBuilder control: () -> Control) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol).font(.system(size: 19, weight: .light)).foregroundStyle(color).frame(width: 35, height: 35).background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            VStack(alignment: .leading, spacing: 5) { Text(title).font(.system(size: 13, weight: .medium)); Text(detail).font(.system(size: 10)).foregroundStyle(.secondary) }
-            Spacer(minLength: 12)
-            control().frame(maxWidth: 205)
-        }.padding(.vertical, 10)
-    }
-    private func settingRow<Control: View>(_ title: String, detail: String? = nil, @ViewBuilder control: () -> Control) -> some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 5) { Text(title).font(.system(size: 12)); if let detail { Text(detail).font(.system(size: 10)).foregroundStyle(.secondary).textSelection(.enabled) } }
-            Spacer(minLength: 5)
-            control()
-        }.padding(.vertical, 9)
-    }
-    private func group<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 0, content: content).padding(17).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.primary.opacity(0.09)))
+
+    private func shortcut(_ title: String) -> some View {
+        Text(title).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
     }
 }
 
-private struct CloudConnectionSettingsView: View {
-    var model: TranscriptionModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var editing = false
-    @State private var legacy = false
-    @State private var apiKey = ""
-    @State private var appID = ""
-    @State private var accessToken = ""
-    private var configured: Bool { model.inventory?.credentialConfigured == true }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 19) {
-            Label("豆包 · 火山引擎", systemImage: "cloud").font(.system(size: 18, weight: .semibold))
-            if configured && !editing {
-                Label(model.fileConnectionVerified ? "文件转写连接已验证" : "凭据已配置", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                Text("实时转写与字幕翻译需分别开通服务。").font(.system(size: 11)).foregroundStyle(.secondary)
-                HStack { Button("测试文件转写连接") { model.testConnection() }; Button("更新 Key…") { editing = true } }.disabled(model.busy || model.updating)
-                Button("移除钥匙串凭据", role: .destructive) { model.removeCredentials() }.font(.system(size: 11)).disabled(model.busy || model.updating)
-            } else {
-                Picker("接入版本", selection: $legacy) { Text("API Key").tag(false); Text("旧版凭据").tag(true) }.pickerStyle(.segmented).disabled(model.busy || model.updating)
-                if legacy { TextField("App ID", text: $appID).disabled(model.busy || model.updating); SecureField("Access Token", text: $accessToken).disabled(model.busy || model.updating) }
-                else { SecureField("API Key", text: $apiKey).disabled(model.busy || model.updating) }
-                HStack { Label("保存至系统钥匙串", systemImage: "lock"); Spacer(); Link("获取 Key ↗", destination: URL(string: "https://console.volcengine.com/speech/new/setting/apikeys")!) }.font(.system(size: 11)).foregroundStyle(.secondary)
-                Text("发送 1 秒静音测试，验证通过后再保存凭据。").font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-            if let message = model.message { Text(message).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled) }
-            HStack {
-                if model.busy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button(configured && !editing ? "完成" : "取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(model.busy)
-                if !configured || editing {
-                    Button("测试并保存") {
-                        let value = DoubaoCredential(apiKey: legacy ? "" : apiKey.trimmingCharacters(in: .whitespacesAndNewlines), appID: legacy ? appID.trimmingCharacters(in: .whitespacesAndNewlines) : "", accessToken: legacy ? accessToken.trimmingCharacters(in: .whitespacesAndNewlines) : "")
-                        model.connect(value) { saved in if saved { apiKey = ""; appID = ""; accessToken = ""; editing = false } }
-                    }.keyboardShortcut(.defaultAction).disabled(model.busy || model.updating || (legacy ? appID.isEmpty || accessToken.isEmpty : apiKey.isEmpty))
-                }
-            }
-        }.textFieldStyle(.roundedBorder).padding(27).frame(width: 470).interactiveDismissDisabled(model.busy)
-            .onDisappear { apiKey = ""; appID = ""; accessToken = "" }
-    }
-}
-
-private struct LocalModelSettingsView: View {
-    var model: TranscriptionModel
-    let family: TranscriptModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var profile = "low-memory"
-    private var installation: LocalInstallation? { model.inventory?.settings.installations[family.rawValue] }
-    private var status: ModelInstallationStatus? { model.inventory?.installations.first { $0.model == family } }
-    private var installing: Bool { model.inventory?.installations.contains { ["installing", "validating"].contains($0.state) } == true }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Label(family.name, systemImage: "desktopcomputer").font(.system(size: 18, weight: .semibold))
-            if let inventory = model.inventory {
-                Text("\(inventory.memoryGiB) GB 内存 · 推荐\(inventory.recommendedProfile == "standard" ? "标准版" : "节省内存版")").font(.system(size: 11)).foregroundStyle(.secondary)
-                if installation?.available == true { Label("已安装 \(installation?.profile == "standard" ? "8-bit" : "4-bit")", systemImage: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(.green) }
-                Picker("模型版本", selection: $profile) { Text("节省内存 · 4-bit").tag("low-memory"); Text("标准 · 8-bit").tag("standard") }.pickerStyle(.segmented)
-                Text("首次完整安装约下载 \(profile == "standard" ? "6" : "4.5") GB，需要 \(profile == "standard" ? "12" : "10") GB 可用空间。").font(.system(size: 11)).foregroundStyle(.secondary)
-                if let status {
-                    HStack { if ["installing", "validating"].contains(status.state) { ProgressView().controlSize(.small) }; Text(status.message).font(.system(size: 11)).textSelection(.enabled) }
-                }
-                if !inventory.localSupported { Text("本地模型需要 Apple Silicon 和至少 16 GB 内存。").font(.system(size: 11)).foregroundStyle(.orange) }
-            } else { ProgressView().controlSize(.small) }
-            if let message = model.message { Text(message).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled) }
-            HStack {
-                Button("查找已有模型…") { model.discoverExisting() }.disabled(model.updating)
-                Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
-                if model.existingModels[family.rawValue] != nil {
-                    Button("使用已有模型") { model.install(family, profile: profile, reuse: true) }.disabled(unavailable)
-                }
-                Button(installation?.available == true ? "安装所选版本" : "安装模型") { model.install(family, profile: profile, reuse: false) }.disabled(unavailable)
-            }
-        }.padding(27).frame(width: 500)
-            .onAppear { profile = installation?.profile ?? model.inventory?.recommendedProfile ?? "low-memory" }
-    }
-    private var unavailable: Bool { model.inventory?.localSupported != true || installing || model.busy || model.updating }
+private enum SettingsCaptionSample {
+    static let lines = [
+        "zh-Hans": "我们会在周五下午三点回顾这次发布。",
+        "zh-Hant": "我們會在週五下午三點回顧這次發布。",
+        "en": "We’ll review the rollout on Friday at 3 PM.",
+        "ja": "金曜日の午後3時にリリースを振り返ります。",
+        "ko": "금요일 오후 3시에 출시 결과를 검토합니다.",
+        "fr": "Nous ferons le bilan du déploiement vendredi à 15 h.",
+        "de": "Wir besprechen die Einführung am Freitag um 15 Uhr.",
+        "es": "Revisaremos el lanzamiento el viernes a las 15:00."
+    ]
 }

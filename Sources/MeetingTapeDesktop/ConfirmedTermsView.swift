@@ -36,6 +36,7 @@ struct ConfirmedTermsView: View {
                     Label("添加术语", systemImage: "plus")
                 }.controlSize(.small).disabled(mutating)
             }
+            if sessionID != nil, !pending.isEmpty { pendingTerms }
             TextField("搜索名称、别名或备注", text: $query).textFieldStyle(.roundedBorder)
             if let message { Text(message).font(.system(size: 12)).foregroundStyle(.orange).textSelection(.enabled) }
             if !conflicts.isEmpty { conflictsView }
@@ -47,27 +48,7 @@ struct ConfirmedTermsView: View {
                     Divider()
                 }
             }
-            if sessionID != nil, !pending.isEmpty {
-                DisclosureGroup("待确认（\(pending.count)）") {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ForEach(pending) { candidate in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(candidate.canonical).font(.system(size: 14, weight: .medium))
-                                if !candidate.aliases.isEmpty { Text(candidate.aliases.joined(separator: "、")).font(.system(size: 12)).foregroundStyle(.secondary) }
-                                if !candidate.note.isEmpty { Text(candidate.note).font(.system(size: 12)).textSelection(.enabled) }
-                                references(candidate.references)
-                                HStack {
-                                    Button("编辑后确认") {
-                                        editor = TermDraft(term: ConfirmedTerm(id: candidate.id, canonical: candidate.canonical, aliases: candidate.aliases, note: candidate.note, references: candidate.references), global: false)
-                                    }
-                                    Button("忽略") { ignore(candidate) }
-                                }.controlSize(.small).disabled(mutating)
-                            }
-                            Divider()
-                        }
-                    }.padding(.top, 12)
-                }
-            }
+
         }
         .task(id: sessionID) {
             reload()
@@ -80,6 +61,29 @@ struct ConfirmedTermsView: View {
         .sheet(item: $editor) { draft in
             TermEditorView(draft: draft, allowsLocal: sessionID != nil) { term, global in
                 try await persist(term, global: global, origin: draft.origin)
+            }
+        }
+    }
+
+    private var pendingTerms: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("待确认（\(pending.count)）").font(.headline).accessibilityAddTraits(.isHeader)
+            ForEach(pending) { candidate in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(candidate.canonical).font(.system(size: 14, weight: .medium))
+                    if !candidate.aliases.isEmpty {
+                        Text(candidate.aliases.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !candidate.note.isEmpty { Text(candidate.note).font(.caption).textSelection(.enabled) }
+                    references(candidate.references)
+                    HStack {
+                        Button("编辑后确认") {
+                            editor = TermDraft(term: ConfirmedTerm(id: candidate.id, canonical: candidate.canonical, aliases: candidate.aliases, note: candidate.note, references: candidate.references), global: false)
+                        }
+                        Button("忽略") { ignore(candidate) }
+                    }.controlSize(.small).disabled(mutating)
+                }
+                Divider()
             }
         }
     }
@@ -137,7 +141,9 @@ struct ConfirmedTermsView: View {
             DisclosureGroup("原文出处（\(values.count)）") {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(values) { value in
-                        MinutesCitationView(citation: value, onLocate: sessionID != nil && value.sessionID == sessionID ? { onLocate(value) } : nil)
+                        let recording = sessionID.flatMap(UUID.init(uuidString:))
+                        let source = value.sessionID.flatMap(UUID.init(uuidString:))
+                        MinutesCitationView(citation: value, onLocate: recording != nil && source == recording ? { onLocate(value) } : nil)
                     }
                 }
             }.font(.system(size: 11)).foregroundStyle(.secondary)
@@ -157,6 +163,7 @@ struct ConfirmedTermsView: View {
             let resolution = try store.effective(recordingID: sessionID)
             entries = local + global; effective = resolution.terms; conflicts = resolution.conflicts
             ignored = try sessionID.map { try store.ignoredSuggestions(recordingID: $0) } ?? []
+            message = nil
         } catch { message = error.localizedDescription }
     }
 
@@ -177,9 +184,9 @@ struct ConfirmedTermsView: View {
     private func mutate(_ operation: @escaping () async throws -> Void) {
         mutating = true; message = nil
         Task {
-            defer { mutating = false; reload() }
-            do { try await operation(); onChange() }
-            catch { message = error.localizedDescription }
+            defer { mutating = false }
+            do { try await operation(); reload(); onChange() }
+            catch { reload(); message = error.localizedDescription }
         }
     }
 

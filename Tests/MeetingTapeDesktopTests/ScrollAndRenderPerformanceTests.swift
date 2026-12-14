@@ -146,7 +146,7 @@ func largeTranscriptSectionLayoutsLazilyAndReusesComparisonCache() async throws 
     await model.transcription.prepareComparison(for: task.id, activeModel: .moss)
     #expect(model.transcription.comparisonBuildCount == 1)
 
-    let detail = model.detailState.entry(for: item.id)
+    let detail = model.detailState.entry(for: item.reviewID)
     let view = ScrollView {
         LazyVStack(alignment: .leading, spacing: 25) {
             TranscriptSection(
@@ -489,7 +489,7 @@ func transcriptSectionRendersInLightAndDarkModeWithLazyLayout() async throws {
     model.transcription.tasks = [task]
     model.transcription.results = [task.id: [.moss: moss, .qwen: qwen]]
     await model.transcription.prepareComparison(for: task.id, activeModel: .moss)
-    let detail = model.detailState.entry(for: item.id)
+    let detail = model.detailState.entry(for: item.reviewID)
 
     for appearanceName in [NSAppearance.Name.aqua, NSAppearance.Name.darkAqua] {
         let appearance = try #require(NSAppearance(named: appearanceName))

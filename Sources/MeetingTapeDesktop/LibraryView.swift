@@ -4,14 +4,25 @@ import MeetingTapeTranscription
 struct LibraryView: View {
     @Bindable var model: AppModel
     var updater: AppUpdater
+    @State private var history = ReadingHistory()
+    @State private var index = LibraryContent()
+    @State private var summary = LibraryContent.Summary()
+    @State private var hits: [String: LibraryContent.Hit] = [:]
+    @State private var indexVersion = 0
+    @State private var sidebarHidden = false
+    @State private var searching = false
+    @State private var manageLibrary = false
+    @State private var preflight = false
+    @FocusState private var searchingField: Bool
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar.frame(width: 258)
-            Divider()
-            VStack(spacing: 0) {
-                toolbar
+            if !sidebarHidden {
+                sidebar.frame(minWidth: 225, idealWidth: 254, maxWidth: 276)
                 Divider()
+            }
+            VStack(spacing: 0) {
                 if let alert = model.interruptedAlert {
                     interruptedBanner(alert)
                     Divider()
@@ -19,97 +30,134 @@ struct LibraryView: View {
                 if model.showingOnboarding {
                     OnboardingView(model: model, updater: updater)
                 } else if let item = model.selected {
-                    RecordingDetail(model: model, item: item).id(item.id)
+                    MeetingReader(model: model, item: item, place: history.place(for: item),
+                                  hasMinutes: summary.notes.contains(item.id), match: hits[item.id]?.section,
+                                  collapsed: $sidebarHidden)
+                        .id(model.selectionToken)
                 } else {
-                    Spacer()
-                    Image(systemName: "waveform").font(.system(size: 42, weight: .ultraLight)).foregroundStyle(.tertiary)
-                    Text(model.records.isEmpty ? "还没有录音" : "选择一段录音").font(.system(size: 18, weight: .medium)).padding(.top, 12)
-                    Spacer()
+                    emptyLibrary
                 }
-                if let message = model.errorMessage {
-                    HStack(alignment: .top) {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                        Text(message).font(.system(size: 11)).textSelection(.enabled).lineLimit(5)
-                        Spacer()
-                        Button { model.errorMessage = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("关闭提示")
-                    }.padding(14).background(Color.orange.opacity(0.07))
-                }
-                if model.libraryReadOnly {
-                    Text("资料库索引无法保存，整理功能暂不可用。录音文件仍保留在保存位置。")
-                        .font(.system(size: 11)).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(13)
-                }
-                if let message = model.savedMessage {
-                    HStack {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        Text(message).font(.system(size: 11))
-                        Spacer()
-                        Button("查看录音") { model.onOpenLibrary?(); model.savedMessage = nil }.buttonStyle(.plain).foregroundStyle(.blue)
-                        Button { model.savedMessage = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("关闭保存提示")
-                    }.padding(12).background(Color.green.opacity(0.04))
-                }
-            }.background(Color(nsColor: .textBackgroundColor))
+                notices
+            }
+            .frame(minWidth: 535, maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .textBackgroundColor))
         }
-        .frame(minWidth: 800, minHeight: 540)
+        .frame(minWidth: 794, minHeight: 528)
         .environment(model.transcription)
+        .disabled(model.shuttingDown)
+        .tint(.indigo)
+        .task(id: LibraryIndexRequest(model)) { await loadContent() }
+        .task(id: "\(indexVersion)-\(model.query)") { await search() }
+        .onReceive(NotificationCenter.default.publisher(for: .focusMeetingSearch)) { _ in
+            sidebarHidden = false
+            Task { @MainActor in searchingField = true }
+        }
+        .background(LibraryKeys(model: model))
+        .sheet(isPresented: $preflight) { MeetingSetupRecordingView(model: model) }
+        .onReceive(NotificationCenter.default.publisher(for: .prepareMeetingRecording)) { _ in
+            if model.canStart { preflight = true }
+        }
+        .sheet(isPresented: $manageLibrary) { LibraryMaintenanceView(model: model) }
     }
 
-    private var toolbar: some View {
-        let action = model.primaryRecordAction
-        return HStack {
-            Text("资料库").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-            Spacer()
-            if case .showPanel(let elapsed) = action {
-                Circle().fill(.red.opacity(0.75)).frame(width: 5, height: 5)
-                Text(recordingTime(elapsed)).monospacedDigit().font(.system(size: 11)).foregroundStyle(.secondary)
+    private func loadContent() async {
+        do {
+            try await Task.sleep(for: .milliseconds(120))
+            let transcription = model.transcription
+            let documents = model.records.filter { $0.removedAt == nil }.map { item in
+                let task = transcription.task(for: item)
+                let results = task.flatMap { transcription.results[$0.id] } ?? [:]
+                return LibraryContent.Document(id: item.id, session: item.snapshot.sessionID, results: Array(results.values))
             }
-            Button {
-                switch action {
-                case .start:
-                    model.start()
-                case .showPanel:
-                    model.panelExpanded = true; model.onShowRecordingPanel?(); model.onChange?()
-                case .busy:
-                    break
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    switch action {
-                    case .start:
-                        Image(systemName: "record.circle")
-                    case .showPanel:
-                        Image(systemName: "pip")
-                    case .busy:
-                        ProgressView().controlSize(.small).scaleEffect(0.7).accessibilityHidden(true)
-                    }
-                    Text(action.libraryButtonTitle)
-                }
-                .font(.system(size: 12, weight: .medium))
-                .padding(.horizontal, 13).padding(.vertical, 8)
-                .background(toolbarButtonBackground(for: action))
-                .foregroundStyle(toolbarButtonForeground(for: action))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .opacity(action.isBusy ? 0.6 : 1)
-            }
-            .buttonStyle(.plain)
-            .disabled(action.isBusy)
-            .accessibilityLabel(action.libraryButtonTitle)
-            Button { model.onOpenSettings?() } label: { Image(systemName: "slider.horizontal.3").frame(width: 28, height: 30) }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("设置")
-        }.padding(.horizontal, 24).frame(height: 58)
+            let update = try await index.rebuild(documents, minutes: model.minutes.store, live: model.liveCaptions.store)
+            try Task.checkCancellation()
+            summary = update
+            model.library.pendingItemIDs = update.pending
+            indexVersion &+= 1
+        } catch is CancellationError {} catch { model.errorMessage = error.localizedDescription }
     }
 
-    private func toolbarButtonBackground(for action: PrimaryRecordAction) -> Color {
-        switch action {
-        case .start: return Color.accentColor
-        case .showPanel: return Color.primary.opacity(0.05)
-        case .busy: return Color.primary.opacity(0.08)
+    private func search() async {
+        let phrase = model.query
+        guard !phrase.isEmpty else { hits = [:]; searching = false; return }
+        searching = true
+        do {
+            try await Task.sleep(for: .milliseconds(100))
+            let match = try await index.search(phrase)
+            try Task.checkCancellation()
+            guard model.query == phrase else { return }
+            hits = match
+            model.library.matchingContentIDs = Set(match.keys)
+            searching = false
+        } catch is CancellationError {} catch {
+            searching = false
+            model.errorMessage = error.localizedDescription
         }
     }
 
-    private func toolbarButtonForeground(for action: PrimaryRecordAction) -> Color {
-        switch action {
-        case .start: return .white
-        case .showPanel: return .primary
-        case .busy: return .secondary
+    private var emptyLibrary: some View {
+        VStack {
+            if sidebarHidden {
+                HStack { Button("显示侧栏", systemImage: "sidebar.left") { sidebarHidden = false }; Spacer() }.padding()
+            }
+            Spacer()
+            if model.records.allSatisfy({ $0.removedAt != nil }) {
+                ContentUnavailableView {
+                    Label("还没有会议", systemImage: "waveform")
+                } description: {
+                    Text("录音结束后，可以在这里回听、转写和整理纪要。")
+                } actions: {
+                    Button("开始第一次录音") { preflight = true }.disabled(!model.canStart).buttonStyle(.borderedProminent)
+                    Button("选择已有录音目录") { model.chooseDirectory() }.disabled(model.active || model.operation != nil)
+                }
+            } else if searching {
+                ProgressView("查找会议内容…")
+            } else {
+                ContentUnavailableView {
+                    Label(model.query.isEmpty ? "此分类暂无会议" : "没有找到匹配的会议", systemImage: "magnifyingglass")
+                } actions: {
+                    Button("返回全部会议") { model.query = ""; model.filter = "all" }
+                }
+            }
+            Spacer()
+        }
+    }
+
+    @ViewBuilder private var notices: some View {
+        if let error = model.detailState.draftError {
+            HStack {
+                Label(error, systemImage: "exclamationmark.triangle").textSelection(.enabled)
+                Spacer()
+                Button("重试保存") { Task { _ = await model.detailState.flushDrafts() } }
+            }.padding(12).background(.orange.opacity(0.1))
+        }
+        if let error = model.playbackError {
+            HStack {
+                Label(error, systemImage: "speaker.slash")
+                Spacer()
+                Button { model.playbackError = nil } label: { Image(systemName: "xmark") }.accessibilityLabel("关闭播放提示")
+            }.padding(12).background(.orange.opacity(0.1))
+        }
+        if let message = model.errorMessage {
+            HStack(alignment: .top) {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                Text(message).font(.system(size: 11)).textSelection(.enabled).lineLimit(5)
+                Spacer()
+                Button { model.errorMessage = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("关闭提示")
+            }.padding(14).background(Color.orange.opacity(0.07))
+        }
+        if model.libraryReadOnly {
+            Text("资料库索引无法保存，整理功能暂不可用。录音文件仍保留在保存位置。")
+                .font(.system(size: 11)).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(13)
+        }
+        if let message = model.savedMessage {
+            HStack {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Text(message).font(.system(size: 11))
+                Spacer()
+                Button("查看录音") { model.onOpenLibrary?(); model.savedMessage = nil }.buttonStyle(.plain).foregroundStyle(.blue)
+                Button { model.savedMessage = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("关闭保存提示")
+            }.padding(12).background(Color.green.opacity(0.04))
         }
     }
 
@@ -138,61 +186,171 @@ struct LibraryView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("MeetingTape").font(.system(size: 15, weight: .semibold)).padding(.top, 24).padding(.horizontal, 23)
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
-                TextField("搜索录音", text: $model.query).textFieldStyle(.plain).font(.system(size: 12)).accessibilityLabel("搜索录音")
-            }.padding(9).background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).stroke(.primary.opacity(0.04))).padding(17)
-            VStack(spacing: 3) {
-                filterButton("all", "所有录音", "tray.full")
-                filterButton("starred", "已标记", "star")
-                filterButton("today", "今天", "calendar")
-            }.padding(.horizontal, 12).padding(.bottom, 15)
-            Divider()
+            HStack {
+                Text("MeetingTape").font(.system(size: 16, weight: .bold))
+                Spacer()
+                Button { sidebarHidden = true } label: { Image(systemName: "sidebar.left") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("收起侧栏")
+                    .disabled(model.showingOnboarding)
+            }.padding(.horizontal, 18).frame(height: 48)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                TextField("搜索会议、纪要和原文", text: $model.query)
+                    .accessibilityLabel("搜索会议、纪要和原文")
+                    .textFieldStyle(.plain).focused($searchingField).foregroundStyle(.primary)
+                    .onSubmit { searchingField = false }
+                    .onExitCommand {
+                        if model.query.isEmpty { searchingField = false } else { model.query = "" }
+                    }
+                    .onKeyPress(.downArrow) { model.stepSelection(1); return .handled }
+                    .onKeyPress(.upArrow) { model.stepSelection(-1); return .handled }
+                if model.query.isEmpty { Text("⌘F").font(.caption) }
+                else {
+                    Button { model.query = ""; searchingField = true } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                }
+            }
+            .foregroundStyle(.secondary).padding(.horizontal, 9).frame(height: 34)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(searchingField ? Color.indigo : Color.secondary.opacity(0.25)))
+            .padding(.horizontal, 14)
+            Picker("筛选会议", selection: $model.filter) {
+                Text("全部").tag("all")
+                Text("今天").tag("today")
+                Text("星标").tag("starred")
+                Text("待办").tag("tasks")
+            }.labelsHidden().pickerStyle(.segmented).padding(.horizontal, 14).padding(.vertical, 12)
+            if summary.unreadable > 0 && (!model.query.isEmpty || model.filter == "tasks") {
+                Label("部分文稿无法搜索", systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange).padding(.horizontal, 16)
+            }
             if model.active {
-                Button { model.panelExpanded = true; model.onShowRecordingPanel?(); model.onChange?() } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "waveform").foregroundStyle(.red.opacity(0.75))
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(model.activeTitle).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                            Text(model.statusText).font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }.padding(13).background(Color.red.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(.plain).padding(.horizontal, 10).padding(.top, 10).accessibilityLabel("显示正在录制的录音")
+                Button {
+                    model.panelExpanded = true
+                    model.onShowRecordingPanel?()
+                    model.onChange?()
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(model.activeTitle, systemImage: "record.circle").fontWeight(.medium)
+                        Text(model.recordingPresentation.statusText).font(.caption).lineLimit(2)
+                    }
+                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12).background(.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+                }.buttonStyle(.plain).foregroundStyle(.red).padding(.horizontal, 11).accessibilityLabel("打开正在录制的会议")
             }
-            ScrollView {
-                let visibleRecords = model.visibleRecords
-                LazyVStack(spacing: 3) {
-                    ForEach(model.pendingRecoveries) { pending in
-                        pendingRecoveryRow(pending)
-                    }
-                    ForEach(visibleRecords) { item in
-                        Button { model.select(item.id) } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "waveform").font(.system(size: 14)).foregroundStyle(.blue.opacity(0.65)).frame(width: 29, height: 31).background(Color.blue.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(item.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                                    HStack(spacing: 6) {
-                                        Text(item.date, format: .dateTime.month().day())
-                                        Text("·")
-                                        Text(recordingTime(item.snapshot.elapsedSeconds))
-                                    }.font(.system(size: 10)).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                                if item.starred { Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(.orange.opacity(0.65)) }
-                            }.padding(.horizontal, 10).padding(.vertical, 12).contentShape(Rectangle())
-                                .background(model.selectedID == item.id ? Color.accentColor.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 9))
-                        }.buttonStyle(.plain).accessibilityLabel(item.title)
-                    }
-                    if visibleRecords.isEmpty, !model.records.isEmpty { Text("没有找到录音").font(.system(size: 11)).foregroundStyle(.tertiary).padding(.top, 35) }
-                }.padding(9)
+            meetingList
+            if model.libraryReadOnly || model.records.contains(where: { $0.removedAt != nil }) {
+                Button(model.libraryReadOnly ? "检查并重建索引…" : "最近移出", systemImage: model.libraryReadOnly ? "externaldrive.badge.exclamationmark" : "tray.and.arrow.down") {
+                    manageLibrary = true
+                }.buttonStyle(.plain).foregroundStyle(.secondary).padding(14)
             }
             Divider()
-            Button { model.chooseDirectory() } label: {
-                HStack(spacing: 8) { Image(systemName: "folder"); Text(URL(fileURLWithPath: model.outputDirectory).lastPathComponent).lineLimit(1); Spacer(); Image(systemName: "chevron.up.chevron.down").font(.system(size: 8)) }.font(.system(size: 11)).foregroundStyle(.secondary).padding(17)
-            }.buttonStyle(.plain).disabled(model.active || model.operation != nil).accessibilityLabel("选择录音保存位置")
-        }.background(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+            recordingControls
+        }.background(scheme == .dark ? Color.white.opacity(0.035) : Color(red: 0.947, green: 0.956, blue: 0.98))
+    }
+
+    private var meetingList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                let records = model.visibleRecords
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    ForEach(model.pendingRecoveries) { pendingRecoveryRow($0) }
+                    ForEach(Array(records.enumerated()), id: \.element.id) { offset, item in
+                        if offset == 0 || dayLabel(records[offset-1].date) != dayLabel(item.date) {
+                            Text(dayLabel(item.date)).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                                .padding(.top, 9).padding(.bottom, 4).padding(.leading, 9)
+                        }
+                        meetingRow(item).id(item.id)
+                    }
+                }.padding(.horizontal, 10).padding(.bottom, 12)
+            }
+            .onChange(of: model.selectedID) { _, selected in
+                if let selected { proxy.scrollTo(selected) }
+            }
+        }
+    }
+
+    private func dayLabel(_ date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "今天" }
+        if calendar.isDateInYesterday(date) { return "昨天" }
+        if calendar.isDate(date, equalTo: Date(), toGranularity: .weekOfYear) { return "本周早些时候" }
+        return date.formatted(.dateTime.year().month())
+    }
+
+    private func stateLabel(_ item: RecordingItem) -> String {
+        if summary.pending.contains(item.id) { return "待办" }
+        if summary.notes.contains(item.id) { return "纪要" }
+        if summary.bilingual.contains(item.id) { return "双语" }
+        if summary.transcripts.contains(item.id) { return "转写" }
+        return ""
+    }
+
+    private func meetingRow(_ item: RecordingItem) -> some View {
+        let active = model.selectedID == item.id
+        let badge = stateLabel(item)
+        return Button {
+            searchingField = false
+            model.select(item.id)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "waveform").font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(active ? Color.indigo : Color.secondary).frame(width: 21)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Text(item.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                            .foregroundStyle(active ? Color.indigo : Color.primary)
+                        Spacer(minLength: 0)
+                        if item.starred { Image(systemName: "star.fill").foregroundStyle(.orange).font(.caption) }
+                    }
+                    if let hit = hits[item.id], !model.query.isEmpty {
+                        Text(hit.section.label + " · " + hit.excerpt).lineLimit(2).font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: 5) {
+                            Text(item.date, format: .dateTime.month().day().hour().minute())
+                            Text("·")
+                            Text(recordingTime(item.snapshot.elapsedSeconds))
+                            Spacer(minLength: 0)
+                            if !badge.isEmpty { Text(badge).fixedSize() }
+                        }.font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                }
+            }.padding(.horizontal, 11).padding(.vertical, 11).contentShape(Rectangle())
+                .background(active ? Color.indigo.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+        }.buttonStyle(.plain).accessibilityLabel(item.title).accessibilityValue(badge).accessibilityAddTraits(active ? .isSelected : [])
+            .help(item.title)
+            .contextMenu {
+                Button(item.starred ? "取消星标" : "添加星标") { model.toggleStar(item.id) }.disabled(model.libraryReadOnly)
+                Button("在 Finder 中显示") { model.reveal(item) }
+                Divider()
+                Button("移出资料库") { model.moveFromLibrary(item) }.disabled(model.libraryReadOnly)
+            }
+    }
+
+    private var recordingControls: some View {
+        let action = model.primaryRecordAction
+        return HStack(spacing: 10) {
+            Button {
+                switch action {
+                case .start: preflight = true
+                case .showPanel:
+                    model.panelExpanded = true
+                    model.onShowRecordingPanel?()
+                    model.onChange?()
+                case .busy: break
+                }
+            } label: {
+                HStack(spacing: 9) {
+                    if action.isBusy { ProgressView().controlSize(.small) }
+                    else { Image(systemName: action.canStart ? "record.circle.fill" : "pip").foregroundStyle(.red) }
+                    Text(action.libraryButtonTitle).fontWeight(.semibold)
+                }.frame(maxWidth: .infinity).frame(height: 36)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(.secondary.opacity(0.2)))
+            }.buttonStyle(.plain).disabled(action.isBusy)
+            Button { model.onOpenSettings?() } label: {
+                Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 28, height: 32)
+            }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("设置").help("设置  ⌘,")
+        }.padding(.horizontal, 15).frame(height: 62)
     }
 
     @ViewBuilder
@@ -246,158 +404,38 @@ struct LibraryView: View {
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.24), lineWidth: 0.7))
         }
     }
-
-    private func filterButton(_ key: String, _ title: String, _ symbol: String) -> some View {
-        Button { model.filter = key } label: {
-            HStack(spacing: 11) { Image(systemName: symbol).frame(width: 17); Text(title); Spacer() }.font(.system(size: 12, weight: model.filter == key ? .medium : .regular)).padding(.horizontal, 12).padding(.vertical, 9)
-                .foregroundStyle(model.filter == key ? Color.accentColor : .secondary)
-                .background(model.filter == key ? Color.accentColor.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
-        }.buttonStyle(.plain)
-    }
 }
 
-private struct RecordingDetail: View {
-    var model: AppModel
-    private var captions: LiveCaptionModel
-    let item: RecordingItem
-    @State private var editedTitle = ""
-    @State private var liveArchive: LiveCaptionArchive?
-    @State private var liveArchiveError: String?
-    @FocusState private var editing: Bool
+extension Notification.Name {
+    static let prepareMeetingRecording = Notification.Name("MeetingTape.prepareMeetingRecording")
+    static let focusMeetingSearch = Notification.Name("MeetingTape.focusMeetingSearch")
+}
 
-    init(model: AppModel, item: RecordingItem) {
-        self.model = model; self.item = item; captions = model.liveCaptions
-    }
+private struct LibraryKeys: NSViewRepresentable {
+    let model: AppModel
+    func makeNSView(context: Context) -> Monitor { Monitor(model) }
+    func updateNSView(_ nsView: Monitor, context: Context) {}
+    static func dismantleNSView(_ nsView: Monitor, coordinator: ()) { nsView.stop() }
 
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 25) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        TextField("录音标题", text: $editedTitle).font(.system(size: 24, weight: .semibold)).textFieldStyle(.plain).focused($editing).onSubmit { commitTitle() }.disabled(model.libraryReadOnly).accessibilityLabel("录音标题")
-                        Text(item.date.formatted(date: .abbreviated, time: .shortened) + "  ·  " + recordingTime(item.snapshot.elapsedSeconds)).font(.system(size: 11)).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button { model.toggleStar(item.id) } label: { Image(systemName: item.starred ? "star.fill" : "star").foregroundStyle(item.starred ? .orange.opacity(0.75) : .secondary).frame(width: 30, height: 30) }.buttonStyle(.plain).disabled(model.libraryReadOnly).accessibilityLabel(item.starred ? "取消标记" : "标记录音")
+    final class Monitor: NSView {
+        private var handler: Any?
+        init(_ model: AppModel) {
+            super.init(frame: .zero)
+            handler = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak model] e in
+                guard let window = self?.window, e.window === window, window.isKeyWindow, window.attachedSheet == nil,
+                      let model, !model.showingOnboarding,
+                      !(window.firstResponder is NSTextView), !(window.firstResponder is NSControl),
+                      e.modifierFlags.intersection([.control, .command, .option, .shift]).isEmpty else { return e }
+                switch e.keyCode {
+                case 125: model.stepSelection(1)
+                case 126: model.stepSelection(-1)
+                case 49 where !e.isARepeat: model.togglePlayback()
+                default: return e
                 }
-                let detail = model.detailState.entry(for: item.id)
-                let playbackBusy = model.isRecordingActive || model.operation != nil
-                WaveformPanelView(
-                    playback: model.playback,
-                    item: item,
-                    playbackDisabled: !item.exists || playbackBusy,
-                    onTogglePlayback: { model.togglePlayback() },
-                    onSeek: { model.seek($0) }
-                )
-                MeetingMinutesView(model: model, item: item, detail: detail)
-                if let liveArchive {
-                    LiveCaptionArchiveView(
-                        captions: captions,
-                        detail: detail,
-                        item: item,
-                        archive: liveArchive,
-                        recordingActive: model.isRecordingActive,
-                        playbackDisabled: playbackBusy,
-                        onPlaySegment: { model.playSegment($0) }
-                    )
-                }
-                if let liveArchive { CaptionStatisticsView(archive: liveArchive) }
-                if let liveArchiveError { Text(liveArchiveError).font(.system(size: 11)).foregroundStyle(.orange) }
-                TranscriptSection(
-                    item: item,
-                    detail: detail,
-                    recordingActive: model.isRecordingActive,
-                    playbackDisabled: playbackBusy,
-                    onPlaySegment: { model.playSegment($0) }
-                )
-                HStack(alignment: .top, spacing: 35) {
-                    VStack(alignment: .leading, spacing: 15) {
-                        Text("录音来源").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                        sourceRow("系统音频", "左声道", "speaker.wave.2", .blue)
-                        sourceRow("麦克风", "右声道", "mic", .teal)
-                    }
-                    Spacer()
-                    VStack(alignment: .leading, spacing: 15) {
-                        Text("保存位置").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                        Button { model.reveal(item) } label: { Label(item.url.deletingLastPathComponent().lastPathComponent, systemImage: "folder").font(.system(size: 12)) }.buttonStyle(.plain).foregroundStyle(.secondary)
-                        if item.snapshot.rawOutputPath != nil { Text("已保留原始麦克风").font(.system(size: 10)).foregroundStyle(.secondary) }
-                    }
-                }
-                if !item.snapshot.degradedIntervals.isEmpty || !item.snapshot.interruptions.isEmpty || item.snapshot.recoveryNote != nil {
-                    DisclosureGroup("录音状态记录") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if item.snapshot.recoveryNote != nil { Text("此录音从最后一次安全保存的位置恢复，此后的音频可能缺失。") }
-                            ForEach(Array(item.snapshot.interruptions.enumerated()), id: \.offset) { _, interval in Text("\(recordingTime(interval.startSeconds))–\(recordingTime(interval.endSeconds))  \(interval.source == .system ? "系统音频" : interval.source == .microphone ? "麦克风音频" : "音源")中断") }
-                            ForEach(Array(item.snapshot.degradedIntervals.enumerated()), id: \.offset) { _, interval in Text("\(recordingTime(interval.startSeconds))–\(recordingTime(interval.endSeconds))  麦克风使用原始音频") }
-                        }.font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
-                    }.font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text(item.exists ? "双声道 AAC · 48 kHz" : "文件已移动或丢失").font(.system(size: 10)).foregroundStyle(.tertiary)
-                    Spacer()
-                    Button("在 Finder 中显示") { model.reveal(item) }.font(.system(size: 11)).buttonStyle(.plain).foregroundStyle(.blue)
-                }
-            }.padding(31)
-        }.onAppear { editedTitle = item.title }.onChange(of: editing) { _, focused in if !focused { commitTitle() } }
-            .task(id: "\(item.snapshot.sessionID)-\(captions.archiveRevision)") {
-                do { liveArchive = try await captions.store.load(item.snapshot.sessionID); liveArchiveError = nil }
-                catch { liveArchiveError = "实时字幕无法读取：\(error.localizedDescription)" }
+                return nil
             }
-    }
-
-    private func commitTitle() { if editedTitle != item.title { model.rename(item.id, to: editedTitle) } }
-
-    private func sourceRow(_ title: String, _ description: String, _ symbol: String, _ color: Color) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(color.opacity(0.7)).frame(width: 30, height: 32).background(color.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            VStack(alignment: .leading, spacing: 5) { Text(title).font(.system(size: 12)); Text(description).font(.system(size: 10)).foregroundStyle(.tertiary) }
         }
-    }
-}
-
-private struct WaveformPanelView: View {
-    var playback: PlaybackState
-    let item: RecordingItem
-    let playbackDisabled: Bool
-    let onTogglePlayback: () -> Void
-    let onSeek: (Double) -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Label("系统音频", systemImage: "circle.fill").foregroundStyle(.blue.opacity(0.6))
-                Label("麦克风", systemImage: "circle.fill").foregroundStyle(.teal.opacity(0.65))
-                Spacer()
-            }.font(.system(size: 9)).padding(16)
-            Divider().opacity(0.45)
-            VStack(spacing: 16) {
-                RecordedWave(levels: playback.waveform.system, color: .blue.opacity(0.45)).frame(height: 48)
-                RecordedWave(levels: playback.waveform.microphone, color: .teal.opacity(0.5)).frame(height: 48)
-                HStack { Text("00:00"); Spacer(); Text(recordingTime(item.snapshot.elapsedSeconds / 2)); Spacer(); Text(recordingTime(item.snapshot.elapsedSeconds)) }.font(.system(size: 9, design: .monospaced)).foregroundStyle(.tertiary)
-            }.padding(18)
-            Divider().opacity(0.45)
-            HStack(spacing: 12) {
-                Button { onTogglePlayback() } label: { Image(systemName: playback.playing ? "pause.fill" : "play.fill").font(.system(size: 13)).foregroundStyle(.white).frame(width: 33, height: 33).background(Color.accentColor, in: Circle()) }.buttonStyle(.plain).disabled(!playback.playing && playbackDisabled).accessibilityLabel(playback.playing ? "暂停播放" : "播放录音")
-                Text(recordingTime(playback.seconds)).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).frame(width: 42)
-                Slider(value: Binding(get: { playback.seconds }, set: { onSeek($0) }), in: 0...max(playback.duration, 1)).controlSize(.mini).disabled(playback.duration == 0).accessibilityLabel("播放进度")
-                Text(recordingTime(playback.duration > 0 ? playback.duration : item.snapshot.elapsedSeconds)).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
-            }.padding(15)
-        }.background(Color.blue.opacity(0.022), in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.045)))
-    }
-}
-
-struct RecordedWave: View {
-    let levels: [Double]
-    let color: Color
-    var body: some View {
-        Canvas { context, size in
-            guard !levels.isEmpty else { return }
-            let step = size.width / Double(levels.count)
-            for (index, level) in levels.enumerated() {
-                let height = max(2, meterHeight(level) * size.height)
-                let rect = CGRect(x: Double(index) * step, y: (size.height - height) / 2, width: max(1, step - 1.5), height: height)
-                context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(color))
-            }
-        }.accessibilityLabel("录音波形")
+        required init?(coder: NSCoder) { nil }
+        func stop() { if let handler { NSEvent.removeMonitor(handler); self.handler = nil } }
     }
 }

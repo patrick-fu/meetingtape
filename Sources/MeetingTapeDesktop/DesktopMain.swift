@@ -34,6 +34,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         AppAppearance.saved.apply()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 730), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = "MeetingTape"
+        window.titleVisibility = .hidden
         window.minSize = NSSize(width: 820, height: 600)
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
@@ -93,8 +94,9 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 710), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 990, height: 710), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = "设置"
+            window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
             window.minSize = NSSize(width: 800, height: 600)
@@ -111,6 +113,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
 
     private func updateWindows() {
         let next = WindowSyncState.capture(from: model)
+        statusItem.button?.toolTip = next.statusDescription
         let previous = lastWindowState
         let panelVisibilityMismatch = next.panelVisible != recordingPanel.isVisible
         guard next != previous || panelVisibilityMismatch else { return }
@@ -145,9 +148,11 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleRecording() {
         switch model.primaryRecordAction {
         case .start:
-            model.start()
+            showLibrary()
+            NotificationCenter.default.post(name: .prepareMeetingRecording, object: nil)
         case .showPanel:
-            Task { _ = await model.stop() }
+            let session = model.recordingPresentation.sessionID
+            Task { await model.stopRecording(sessionID: session) }
         case .busy:
             break
         }
@@ -214,6 +219,11 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    @objc private func searchLibrary() {
+        if libraryWindow?.isKeyWindow != true { showLibrary() }
+        NotificationCenter.default.post(name: .focusMeetingSearch, object: nil)
+    }
+
     private func configureMenu() {
         let main = NSMenu()
         let appMenu = NSMenu()
@@ -231,6 +241,8 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "搜索会议", action: #selector(searchLibrary), keyEquivalent: "f").target = self
         let editRoot = NSMenuItem(); editRoot.submenu = edit; main.addItem(editRoot)
         let windows = NSMenu(title: "窗口")
         windows.addItem(withTitle: "资料库", action: #selector(showLibrary), keyEquivalent: "1").target = self
@@ -249,6 +261,7 @@ struct WindowSyncState: Equatable {
     var panelPinned: Bool
     var panelVisible: Bool
     var statusTitle: String
+    var statusDescription: String
     var recordMenuTitle: String
     var recordMenuEnabled: Bool
     var panelMenuEnabled: Bool
@@ -264,12 +277,14 @@ struct WindowSyncState: Equatable {
         } else {
             statusTitle = ""
         }
+        let presentation = model.recordingPresentation
         return WindowSyncState(
-            panelExpanded: model.panelExpanded || (!model.active && model.operation == nil && model.interruptedAlert != nil),
-            compactHeight: model.liveCaptions.compactHeight,
+            panelExpanded: presentation.panelExpanded,
+            compactHeight: presentation.compactHeight,
             panelPinned: model.panelPinned,
             panelVisible: model.panelVisible,
             statusTitle: statusTitle,
+            statusDescription: presentation.statusText,
             recordMenuTitle: action.menuItemTitle,
             recordMenuEnabled: action.menuItemEnabled,
             panelMenuEnabled: model.panelVisible

@@ -2,229 +2,488 @@ import MeetingTapeTranscription
 import SwiftUI
 
 struct MeetingMinutesView: View {
-    var model: AppModel
+    let model: AppModel
     let item: RecordingItem
     @Bindable var detail: DetailSessionEntry
-    private var minutes: MeetingMinutesModel
-    private var transcription: TranscriptionModel
-    private var captions: LiveCaptionModel
+    let onLocate: (TranscriptCitation) -> Void
+    private let selectionToken: UUID?
     @State private var versions: [MeetingMinutesVersion] = []
-    @State private var saving = false
-    @State private var sourceChanged = false
+    private var saving: Bool { minutes.savingSessions.contains(sessionID) }
+    @State private var setup: MeetingSetupRepair?
+    @State private var setupParent: String?
+    @State private var sources: MinutesReviewSources?
+    @State private var sourceError: String?
     @State private var message: String?
     @State private var run: MinutesRun?
-    @State private var citation: TranscriptCitation?
+    @State private var panel: Panel?
+    @State private var presentation = UUID()
+    @State private var confirmDiscard = false
 
-    private var selectedID: String {
-        get { detail.minutesSelectedVersionID }
-        nonmutating set { detail.minutesSelectedVersionID = newValue }
-    }
-    private var editing: Bool {
-        get { detail.minutesEditing }
-        nonmutating set { detail.minutesEditing = newValue }
-    }
-    private var draft: String {
-        get { detail.minutesDraft }
-        nonmutating set { detail.minutesDraft = newValue }
-    }
-
-    init(model: AppModel, item: RecordingItem, detail: DetailSessionEntry) {
-        self.model = model; self.item = item; self.detail = detail
-        minutes = model.minutes; transcription = model.transcription; captions = model.liveCaptions
+    private enum Panel: Identifiable {
+        case versions, terms, citation(String, Int)
+        var id: String {
+            switch self {
+            case .versions: "versions"
+            case .terms: "terms"
+            case let .citation(version, index): "\(version):\(index)"
+            }
+        }
     }
 
+    init(model: AppModel, item: RecordingItem, detail: DetailSessionEntry, onLocate: @escaping (TranscriptCitation) -> Void) {
+        self.model = model
+        self.item = item
+        self.detail = detail
+        self.onLocate = onLocate
+        selectionToken = model.selectionToken
+    }
+
+    private var minutes: MeetingMinutesModel { model.minutes }
+    private var drafts: MinutesDraftStore { model.detailState.minutesDrafts }
     private var sessionID: String { item.snapshot.sessionID }
-    private var version: MeetingMinutesVersion? { versions.first { $0.id == selectedID } }
+    private var version: MeetingMinutesVersion? { versions.first { $0.id == detail.minutesSelectedVersionID } }
+    private var draftCount: Int { versions.count(where: { version in
+        key(for: version.id).map { drafts.drafts[$0] != nil } ?? false
+    }) }
     private var busy: Bool { minutes.busySessionIDs.contains(sessionID) }
+    private var editing: Bool { detail.minutesEditing }
+    private var draftKey: MinutesDraftKey? { version.flatMap { key(for: $0.id) } }
+    private var canPlay: Bool { !model.isRecordingActive && model.operation == nil && item.exists }
+    private var hasUniqueIdentity: Bool {
+        guard let id = UUID(uuidString: sessionID) else { return false }
+        return model.records.lazy.filter { UUID(uuidString: $0.snapshot.sessionID) == id }.prefix(2).count < 2
+    }
+    private var reviewTask: TranscriptionTask? {
+        model.transcription.task(for: item)
+    }
+    private var sourceRevision: String {
+        let task = reviewTask
+        return [sessionID, task?.id ?? "", task?.primaryModel.rawValue ?? "",
+                String(model.transcription.sessionVersion(for: sessionID, inputPath: item.url.path)),
+                String(model.liveCaptions.archiveRevision), String(model.transcription.stateLoaded), String(hasUniqueIdentity)].joined(separator: ":")
+    }
 
     var body: some View {
-        Group {
-            VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 22) {
+            if !hasUniqueIdentity {
+                Label("会议标识无效或重复，无法打开纪要。", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            } else {
                 toolbar
-                if let message = message ?? minutes.errors[sessionID] {
-                    Text(message).font(.system(size: 12)).foregroundStyle(.orange).textSelection(.enabled)
-                }
-                if busy {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text("正在生成纪要…").foregroundStyle(.secondary)
-                        Spacer()
-                        Button("取消生成") { _ = minutes.cancel(sessionID) }
-                    }
-                } else if let run, run.state == "interrupted" || run.state == "failed" {
-                    Text(run.state == "interrupted" ? "上次生成已中断，可重新生成。" : "上次生成未完成，可重新生成。")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                }
+                status
                 if let version {
-                    if sourceChanged {
-                        HStack {
-                            Label("转写已更新", systemImage: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
-                            Spacer()
-                            Button("更新纪要") { generate() }.disabled(busy || editing)
-                        }.font(.system(size: 12))
-                    }
-                    if editing {
-                        TextEditor(text: $detail.minutesDraft)
-                            .font(.system(size: 14, design: .monospaced)).frame(minHeight: 380)
-                            .padding(8).background(.background, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
-                        HStack {
-                            Spacer()
-                            Button("取消") { editing = false }.disabled(saving)
-                            Button("保存为新版本") { save(version) }
-                                .buttonStyle(.borderedProminent).disabled(saving || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
+                    if editing, let draftKey {
+                        editor(for: version, key: draftKey)
                     } else {
-                        MinutesMarkdownView(bodyText: version.body) { index in
-                            guard version.citations.indices.contains(index) else { return }
-                            let value = version.citations[index]
-                            citation = value; model.locateSegment(value.start)
-                        }
-                        if !version.citations.isEmpty {
-                            DisclosureGroup("引用依据（\(version.citations.count)）") {
-                                VStack(alignment: .leading, spacing: 14) {
-                                    ForEach(Array(version.citations.enumerated()), id: \.element.id) { index, value in
-                                        DisclosureGroup("[\(index + 1)] \(value.model) · \(minutesTime(value.start))") {
-                                            MinutesCitationView(citation: value, onLocate: { model.locateSegment(value.start) }, onPlay: { model.playSegment(value.start) })
-                                        }
-                                    }
-                                }.padding(.top, 8)
-                            }.font(.system(size: 12))
-                        }
+                        reader(for: version)
                     }
-                    Divider()
-                    ConfirmedTermsView(sessionID: sessionID, candidates: version.candidateTerms, onLocate: { model.locateSegment($0.start) }, onChange: { minutes.refresh() })
                 } else if !busy {
                     ContentUnavailableView {
-                        Label("会议纪要", systemImage: "note.text")
+                        Label("还没有会议纪要", systemImage: "note.text")
                     } description: {
-                        Text("根据这场录音的转写生成概览、讨论、决策与待办。")
+                        Text("根据本场转写生成会议摘要、决策和待办。")
                     } actions: {
-                        Button("生成纪要") { generate() }.buttonStyle(.borderedProminent)
+                        Button("生成纪要") { generate() }.buttonStyle(.borderedProminent).disabled(saving)
                         Button("纪要设置") { model.onOpenMinutesSettings?() }
-                    }.frame(maxWidth: .infinity, minHeight: 260)
-                    ConfirmedTermsView(sessionID: sessionID, onLocate: { model.locateSegment($0.start) }, onChange: { minutes.refresh() })
+                    }.frame(maxWidth: .infinity, minHeight: 220)
                 }
-            }.padding(24).frame(maxWidth: 960, alignment: .leading).frame(maxWidth: .infinity)
+            }
         }
-        .task(id: "\(sessionID)-\(minutes.revision)") {
-            reload()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onAppear {
+            presentation = UUID()
+            detail.minutesPresentation = presentation
+            handleEditRequest()
         }
-        .onChange(of: transcription.sessionVersion(for: sessionID, inputPath: item.url.path)) { _, _ in
-            refreshSources()
+        .onDisappear {
+            if detail.minutesPresentation == presentation { detail.minutesPresentation = nil }
+            panel = nil
         }
-        .onChange(of: captions.archiveRevision) { _, _ in
-            refreshSources()
+        .task(id: "\(sessionID):\(minutes.revision):\(hasUniqueIdentity)") { await reload() }
+        .task(id: sourceRevision) { await reloadSources() }
+        .task(id: draftKey) {
+            if let draftKey, hasUniqueIdentity { await drafts.restore(draftKey) }
         }
-        .onChange(of: detail.minutesSelectedVersionID) { _, _ in
-            citation = nil
-            refreshSources()
+        .sheet(item: $setup) { issue in
+            MeetingSetupSheet(model: model, repair: issue, returnTitle: "返回纪要", canReturn: {
+                isCurrent(presentation) && setupParent == version?.id
+            })
         }
-        .popover(item: $citation) { value in
-            MinutesCitationView(citation: value, onLocate: { model.locateSegment(value.start) }, onPlay: { model.playSegment(value.start) })
-                .padding(18).frame(width: 430)
+        .onChange(of: detail.minutesEditRequest) { _, _ in handleEditRequest() }
+        .sheet(item: $panel) { panel in
+            switch panel {
+            case .versions:
+                versionHistory
+            case .terms:
+                termPanel
+            case let .citation(versionID, index):
+                if let version, version.id == versionID, version.citations.indices.contains(index) {
+                    citationPanel(version: version, index: index)
+                }
+            }
         }
     }
 
     private var toolbar: some View {
-        HStack(spacing: 12) {
-            Text("会议纪要").font(.system(size: 20, weight: .semibold))
-            Spacer()
-            if !versions.isEmpty {
-                Picker("版本", selection: $detail.minutesSelectedVersionID) {
-                    ForEach(Array(versions.enumerated().reversed()), id: \.element.id) { index, value in
-                        Text("版本 \(index + 1) · \(value.createdAt.formatted(date: .abbreviated, time: .shortened))").tag(value.id)
-                    }
-                }.labelsHidden().frame(maxWidth: 260).disabled(editing || saving)
-                if let version {
-                    Button("编辑") { draft = version.body; editing = true }.disabled(editing || saving)
-                    TranscriptExportButton(item: item, primary: "minutes:" + version.id)
-                }
-                Button("重新生成") { generate() }.disabled(busy || editing || saving)
+        HStack(spacing: 8) {
+            if let version, let number = versions.firstIndex(where: { $0.id == version.id }) {
+                Button { panel = .versions } label: {
+                    Label(draftCount > 0 ? "版本 \(number + 1) · 草稿 \(draftCount)" : "版本 \(number + 1)", systemImage: "clock.arrow.circlepath")
+                }.disabled(saving)
             }
-            Button { model.onOpenMinutesSettings?() } label: { Image(systemName: "gearshape") }
-                .help("纪要设置").accessibilityLabel("纪要设置")
+            Button { panel = .terms } label: { Label("人名与术语", systemImage: "book") }
+            Spacer(minLength: 0)
+            if version != nil {
+                Button { generate() } label: { Label("重新生成", systemImage: "arrow.clockwise") }
+                    .disabled(busy || editing || saving)
+            }
         }.controlSize(.small)
     }
 
-    private func reload() {
-        do {
-            versions = try minutes.store.readSnapshot(sessionID: sessionID)
-            if !versions.contains(where: { $0.id == selectedID }) { selectedID = versions.last?.id ?? "" }
-            run = try minutes.lastRun(sessionID)
-            refreshSources()
-        } catch { message = error.localizedDescription }
-    }
-
-    private func refreshSources() {
-        guard let version else { sourceChanged = false; return }
-        do { sourceChanged = try version.sourcesChanged(MeetingMinutesSources.load(sessionID).citations) }
-        catch { message = error.localizedDescription }
-    }
-
-    private func generate() {
-        message = nil
-        Task {
-            do {
-                let result = try await minutes.generate(sessionID: sessionID, parentID: version?.id)
-                reload(); selectedID = result.id
-            } catch is CancellationError { reload() }
-            catch { message = error.localizedDescription; reload() }
+    @ViewBuilder private var status: some View {
+        if let error = message ?? minutes.errors[sessionID] {
+            Text(error).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
         }
-    }
-
-    private func save(_ version: MeetingMinutesVersion) {
-        saving = true; message = nil
-        Task {
-            defer { saving = false }
-            do {
-                let result = try await minutes.edit(sessionID: sessionID, body: draft, parentID: version.id)
-                editing = false; reload(); selectedID = result.id
-            } catch { message = error.localizedDescription }
-        }
-    }
-}
-
-private struct MinutesMarkdownView: View {
-    let bodyText: String
-    let onCitation: (Int) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(Array(bodyText.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, line in
-                if !line.trimmingCharacters(in: .whitespaces).isEmpty { row(line) }
+        if busy {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("正在生成纪要…").foregroundStyle(.secondary)
+                Spacer()
+                Button("取消生成") { _ = minutes.cancel(sessionID) }
             }
+        } else if let run, ["interrupted", "failed"].contains(run.state) {
+            Text(run.state == "interrupted" ? "上次生成已中断，可重新生成。" : "上次生成未完成，可重新生成。")
+                .font(.callout).foregroundStyle(.secondary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .textSelection(.enabled)
-        .environment(\.openURL, OpenURLAction { url in
-            guard url.scheme == "meetingtape-citation", let index = Int(url.host ?? "") else { return .discarded }
-            onCitation(index - 1); return .handled
+    }
+
+    private func key(for versionID: String) -> MinutesDraftKey? {
+        MinutesDraftKey(sessionID: sessionID, parentID: versionID)
+    }
+
+    private func referencesNeedingReview(_ version: MeetingMinutesVersion) -> Set<Int> {
+        let pending = Set(version.reviewCitationIndices ?? [])
+        guard sources != nil || sourceError != nil else { return pending }
+        return pending.union(MeetingMinutesVersion.citationIndices(in: version.body).filter { index in
+            guard version.citations.indices.contains(index) else { return false }
+            let citation = version.citations[index]
+            return sources?.currentByID[citation.id] != citation
         })
     }
 
-    @ViewBuilder private func row(_ line: String) -> some View {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("# ") {
-            inline(String(trimmed.dropFirst(2))).font(.system(size: 23, weight: .semibold)).padding(.top, 8)
-        } else if trimmed.hasPrefix("## ") {
-            inline(String(trimmed.dropFirst(3))).font(.system(size: 17, weight: .semibold)).padding(.top, 12)
-        } else if trimmed.hasPrefix("### ") {
-            inline(String(trimmed.dropFirst(4))).font(.system(size: 15, weight: .semibold)).padding(.top, 8)
-        } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-            HStack(alignment: .top, spacing: 8) {
-                Text("•").foregroundStyle(.secondary)
-                inline(String(trimmed.dropFirst(2)))
-            }.font(.system(size: 14))
-        } else if trimmed.hasPrefix("> ") {
-            inline(String(trimmed.dropFirst(2))).font(.system(size: 14)).foregroundStyle(.secondary)
-                .padding(.leading, 12)
-        } else { inline(line).font(.system(size: 14)) }
+    private func reader(for version: MeetingMinutesVersion) -> some View {
+        let document = MinutesDocument(version.body)
+        let review = referencesNeedingReview(version)
+        return VStack(alignment: .leading, spacing: 22) {
+            if let draftKey, drafts.drafts[draftKey] != nil {
+                HStack {
+                    Label("此版本有未提交的草稿", systemImage: "square.and.pencil")
+                    Spacer()
+                    Button("继续编辑") { detail.minutesEditing = true }.disabled(saving)
+                }.font(.callout).foregroundStyle(.secondary)
+            }
+            if let draftKey { draftStatus(draftKey) }
+            if let first = review.min() {
+                HStack {
+                    Label("有 \(review.count) 条引文待核对", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("核对引文") { panel = .citation(version.id, first) }
+                }.font(.callout)
+            }
+            MinutesDocumentView(document: document, citations: version.citations, review: review,
+                                canCheckTasks: !saving && draftKey.map { drafts.isRestored($0) && drafts.drafts[$0] == nil } == true,
+                                onCitation: { panel = .citation(version.id, $0) },
+                                onTask: { id, completed in
+                if let body = document.settingTask(id, completed: completed) {
+                    perform { try await minutes.edit(sessionID: sessionID, body: body, parentID: version.id) }
+                }
+            })
+        }
     }
 
-    private func inline(_ value: String) -> Text {
-        let local = value.replacingOccurrences(of: "(#minutes-ref-", with: "(meetingtape-citation://")
-        return Text((try? AttributedString(markdown: local, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(value))
+    private func editor(for version: MeetingMinutesVersion, key: MinutesDraftKey) -> some View {
+        let token = presentation
+        let binding = Binding(
+            get: { drafts.drafts[key]?.body ?? version.body },
+            set: { if !model.shuttingDown, isCurrent(token), editing, detail.minutesSelectedVersionID == version.id { drafts.update(key, body: $0) } }
+        )
+        return VStack(alignment: .leading, spacing: 12) {
+            if drafts.isRestored(key) {
+                MinutesBodyEditor(text: binding).id(key).disabled(saving)
+            }
+            draftStatus(key)
+            HStack {
+                if drafts.drafts[key] != nil {
+                    Button("放弃草稿", role: .destructive) { confirmDiscard = true }.disabled(saving)
+                }
+                Spacer()
+                Button("返回纪要") { detail.minutesEditing = false }.disabled(saving)
+                Button("保存纪要") { save(version, key: key, body: binding.wrappedValue) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(saving || !drafts.isRestored(key) || binding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .confirmationDialog("放弃此版本的草稿？", isPresented: $confirmDiscard) {
+            Button("放弃草稿", role: .destructive) {
+                if let draft = drafts.drafts[key] { drafts.discard(key, revision: draft.revision) }
+                detail.minutesEditing = false
+            }
+        }
+    }
+
+    @ViewBuilder private func draftStatus(_ key: MinutesDraftKey) -> some View {
+        if let error = drafts.errors[key] {
+            HStack {
+                Text(error).foregroundStyle(.orange).textSelection(.enabled)
+                Spacer()
+                Button("重试") {
+                    Task {
+                        if drafts.isRestored(key) { _ = await drafts.flush() }
+                        else { await drafts.restore(key) }
+                    }
+                }
+            }.font(.callout)
+        } else if drafts.restoring.contains(key) {
+            ProgressView("正在恢复草稿…").controlSize(.small)
+        }
+    }
+
+    private var versionHistory: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("纪要版本").font(.title2.weight(.semibold))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(versions.enumerated().reversed()), id: \.element.id) { number, value in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("版本 \(number + 1) · " + value.originLabel).font(.headline)
+                                if let parent = value.parentID, let parentIndex = versions.firstIndex(where: { $0.id == parent }) {
+                                    Text("基于版本 \(parentIndex + 1)").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Text(value.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let draftKey = key(for: value.id), drafts.drafts[draftKey] != nil {
+                                Text("有草稿").font(.caption).foregroundStyle(.secondary)
+                            }
+                            if value.id == detail.minutesSelectedVersionID {
+                                Text("正在查看").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Button("查看") {
+                                    detail.minutesEditing = false
+                                    detail.minutesSelectedVersionID = value.id
+                                    panel = nil
+                                }
+                            }
+                        }.padding(.vertical, 10)
+                        Divider()
+                    }
+                }
+            }
+            HStack {
+                if let version, version.id != versions.last?.id {
+                    Button("存为最新版本") {
+                        panel = nil
+                        detail.minutesEditing = false
+                        perform { try await minutes.edit(sessionID: sessionID, body: version.body, parentID: version.id) }
+                    }
+                }
+                Spacer()
+                Button("完成") { panel = nil }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22).frame(width: 460, height: 350)
+        .task {
+            for version in versions {
+                if Task.isCancelled { break }
+                if let draftKey = key(for: version.id) { await drafts.restore(draftKey) }
+            }
+        }
+    }
+
+    private var termPanel: some View {
+        VStack(alignment: .trailing, spacing: 12) {
+            ScrollView {
+                ConfirmedTermsView(sessionID: sessionID, candidates: version?.candidateTerms ?? [], onLocate: { value in
+                    panel = nil
+                    locate(value)
+                }, onChange: { minutes.refresh() })
+            }
+            Button("完成") { panel = nil }.keyboardShortcut(.defaultAction)
+        }.padding(22).frame(width: 500, height: 440)
+    }
+
+    private func citationPanel(version: MeetingMinutesVersion, index: Int) -> some View {
+        let old = version.citations[index]
+        let alternatives = sources?.alternatives(for: old) ?? []
+        let needsReview = referencesNeedingReview(version).contains(index)
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("核对引文 · \(minutesTime(old.start))").font(.title2.weight(.semibold))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(needsReview ? "历史引文" : "引文原话").font(.headline)
+                    MinutesCitationView(citation: old, onLocate: {
+                        panel = nil
+                        locate(old)
+                    }, onPlay: canPlay ? { play(old) } : nil)
+                    if needsReview || alternatives.contains(where: { $0 != old }) {
+                        Divider()
+                        Text("当前转写").font(.headline)
+                        let count = MeetingMinutesVersion.citationIndices(in: version.body).filter { $0 == index }.count
+                        if count > 1 {
+                            Text("这段引文在正文中使用了 \(count) 次。重新关联会更新所有这些位置，旧版本保留原话。")
+                                .font(.callout).foregroundStyle(.orange)
+                        }
+                        if alternatives.isEmpty {
+                            Text(sourceError ?? "未找到同一音源与时间范围的转写。").foregroundStyle(.secondary)
+                        }
+                        ForEach(alternatives) { value in
+                            MinutesCitationView(citation: value, onLocate: {
+                                panel = nil
+                                locate(value)
+                            }, onPlay: canPlay ? { play(value) } : nil)
+                            Button("关联这段原文") { relink(version, index: index, to: value) }
+                                .buttonStyle(.borderedProminent).disabled(saving || editing)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Spacer()
+                Button("完成") { panel = nil }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22).frame(width: 500, height: 360)
+    }
+
+    private func handleEditRequest() {
+        guard detail.minutesEditRequest != detail.minutesHandledEditRequest, version != nil,
+              !saving, isCurrent(presentation) else { return }
+        detail.minutesHandledEditRequest = detail.minutesEditRequest
+        detail.minutesEditing = true
+    }
+
+    private func reload() async {
+        guard hasUniqueIdentity else { detail.minutesSelectedVersionID = ""; return }
+        do {
+            let loaded = try await minutes.store.load(sessionID: sessionID)
+            guard !Task.isCancelled, selectionToken == model.selectionToken else { return }
+            versions = loaded
+            if !versions.contains(where: { $0.id == detail.minutesSelectedVersionID }) {
+                detail.minutesSelectedVersionID = versions.last?.id ?? ""
+                detail.minutesEditing = false
+            }
+            run = try minutes.lastRun(sessionID)
+            handleEditRequest()
+            for version in loaded.reversed() {
+                if Task.isCancelled { break }
+                if let draftKey = key(for: version.id) { await drafts.restore(draftKey) }
+            }
+        } catch {
+            if !Task.isCancelled { message = error.localizedDescription }
+        }
+    }
+
+    private func reloadSources() async {
+        sources = nil
+        sourceError = nil
+        guard hasUniqueIdentity, model.transcription.stateLoaded else { return }
+        let task = reviewTask
+        let recording = item
+        do {
+            let snapshot = try await Task.detached(priority: .utility) {
+                try MinutesReviewSources(item: recording, task: task)
+            }.value
+            if !Task.isCancelled { sources = snapshot }
+        } catch {
+            if !Task.isCancelled { sourceError = error.localizedDescription }
+        }
+    }
+
+    private func generate() {
+        do {
+            let settings = try TextModelConfiguration().load()
+            if let issue = MeetingSetup.minutes(settings).repair {
+                setupParent = version?.id
+                setup = issue
+                return
+            }
+        } catch { message = error.localizedDescription; return }
+        let parent = version?.id
+        perform { try await minutes.generate(sessionID: sessionID, parentID: parent) }
+    }
+
+    private func save(_ version: MeetingMinutesVersion, key: MinutesDraftKey, body: String) {
+        let revision = drafts.drafts[key]?.revision
+        perform {
+            let result = try await minutes.edit(sessionID: sessionID, body: body, parentID: version.id, draftRevision: revision)
+            if let revision { drafts.discard(key, revision: revision) }
+            return result
+        }
+    }
+
+    private func relink(_ version: MeetingMinutesVersion, index: Int, to current: TranscriptCitation) {
+        let id = sessionID
+        let task = reviewTask
+        let recording = item
+        let revision = sourceRevision
+        let token = presentation
+        panel = nil
+        perform {
+            let latest = try await Task.detached(priority: .utility) {
+                try MinutesReviewSources(item: recording, task: task)
+            }.value
+            guard model.transcription.stateLoaded, revision == sourceRevision, latest.alternatives(for: version.citations[index]).contains(current),
+                  isCurrent(token) else {
+                throw TranscriptionFailure("转写或会议已切换，请重新核对引文。")
+            }
+            return try await minutes.relinkCitation(sessionID: id, parentID: version.id, index: index, to: current)
+        }
+    }
+
+    private func perform(_ operation: @escaping () async throws -> MeetingMinutesVersion) {
+        guard !saving, isCurrent(presentation) else { return }
+        let token = presentation
+        let request = detail.minutesEditRequest
+        let selected = detail.minutesSelectedVersionID
+        guard !model.shuttingDown, minutes.beginSaving(sessionID) else { return }
+        message = nil
+        Task {
+            defer {
+                minutes.endSaving(sessionID)
+                if isCurrent(token) { handleEditRequest() }
+            }
+            do {
+                let result = try await operation()
+                guard result.sessionID.caseInsensitiveCompare(sessionID) == .orderedSame,
+                      detail.minutesEditRequest == request, detail.minutesSelectedVersionID == selected else { return }
+                if detail.minutesEditing, let old = key(for: selected), drafts.drafts[old] != nil { return }
+                detail.minutesEditing = false
+                detail.minutesSelectedVersionID = result.id
+                if isCurrent(token), !versions.contains(where: { $0.id == result.id }) { versions.append(result) }
+            } catch is CancellationError {
+            } catch {
+                if isCurrent(token), detail.minutesEditRequest == request, detail.minutesSelectedVersionID == selected {
+                    message = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func isCurrent(_ token: UUID) -> Bool {
+        detail.minutesPresentation == token && selectionToken == model.selectionToken && model.selected?.id == item.id
+            && model.selected?.snapshot.sessionID == sessionID
+            && model.selected?.snapshot.startedAt == item.snapshot.startedAt && hasUniqueIdentity
+    }
+
+    private func locate(_ value: TranscriptCitation) {
+        if isCurrent(presentation) { onLocate(value) }
+    }
+
+    private func play(_ value: TranscriptCitation) {
+        if isCurrent(presentation), canPlay { model.playSegment(value.start, selectionToken: selectionToken) }
     }
 }
 
@@ -234,22 +493,26 @@ struct MinutesCitationView: View {
     var onPlay: (() -> Void)? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("\(citation.model) · \(citation.source.name)").font(.system(size: 12, weight: .medium))
+                Text("\(citation.model) · \(citation.source.name)").font(.caption.weight(.medium))
                 Spacer()
-                Text("\(minutesTime(citation.start))–\(minutesTime(citation.end))").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("\(minutesTime(citation.start))–\(minutesTime(citation.end))")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            Text(citation.text).font(.system(size: 14)).textSelection(.enabled)
+            Text(citation.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             HStack {
                 if let onLocate { Button("定位原文", action: onLocate) }
-                if let onPlay { Button("播放", action: onPlay) }
+                if let onPlay { Button("回听录音", action: onPlay) }
             }.controlSize(.small)
-        }.padding(.vertical, 6)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
-private func minutesTime(_ value: Double) -> String {
+func minutesTime(_ value: Double) -> String {
     let seconds = Int(max(0, value))
+    if seconds < 3600 { return String(format: "%02d:%02d", seconds / 60, seconds % 60) }
     return String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
 }
