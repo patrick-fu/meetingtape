@@ -37,6 +37,63 @@ public struct MeetingMinutesVersion: Codable, Sendable, Equatable, Identifiable 
     public let elapsedSeconds: Double?
     public let partial: Bool
 
+    public var reviewCitationIndices: [Int]? = nil
+    public var editKind: String? = nil
+
+    public var originLabel: String {
+        switch editKind {
+        case "relink": "重新关联引文"
+        case "edit": "手动编辑"
+        case "restore": "另存旧版"
+        case "generate": "模型生成 · " + model
+        default: model
+        }
+    }
+
+    public static func citationIndices(in text: String) -> [Int] {
+        references(in: text).compactMap { Int($0.output.1).map { $0 - 1 } }
+    }
+
+    private static func references(in text: String) -> [Regex<(Substring, Substring)>.Match] {
+        text.matches(of: /\[[^\]\n]+\]\(#minutes-ref-([1-9][0-9]*)\)/)
+    }
+
+    fileprivate static func replacingReference(_ offset: Int, with replacement: Int, in text: String) -> String {
+        var updated = ""
+        var cursor = text.startIndex
+        for match in references(in: text) where Int(match.output.1) == offset + 1 {
+            updated += text[cursor..<match.range.lowerBound]
+            updated += "[\(replacement + 1)](#minutes-ref-\(replacement + 1))"
+            cursor = match.range.upperBound
+        }
+        updated += text[cursor...]
+        return updated
+    }
+
+    fileprivate func reviewAfterEditing(_ updatedBody: String) -> [Int] {
+        func uses(_ body: String) -> [Int: [String]] {
+            var lines: [Int: [String]] = [:]
+            var precedingItem = ""
+            for line in body.components(separatedBy: .newlines) {
+                let content = line.trimmingCharacters(in: .whitespaces)
+                let comparable = ["- [x] ", "- [X] ", "- [ ] ", "* [x] ", "* [X] ", "* [ ] "]
+                    .contains(where: { content.hasPrefix($0) }) ? String(content.prefix(2) + content.dropFirst(6)) : content
+                if comparable.hasPrefix("- ") || comparable.hasPrefix("* ") {
+                    precedingItem = comparable
+                } else if !comparable.isEmpty, !comparable.hasPrefix("> ") {
+                    precedingItem = ""
+                }
+                for index in Set(Self.citationIndices(in: line)) where citations.indices.contains(index) {
+                    lines[index, default: []].append(comparable.hasPrefix("> ") ? precedingItem + "\n" + comparable : comparable)
+                }
+            }
+            return lines
+        }
+        let before = uses(body)
+        let pending = Set(reviewCitationIndices ?? [])
+        return uses(updatedBody).filter { index, lines in pending.contains(index) || before[index] != lines }.keys.sorted()
+    }
+
     public func sourcesChanged(_ sources: [TranscriptCitation]) throws -> Bool {
         try sourceFingerprint != MeetingMinutesGenerator.fingerprint(sources)
     }
@@ -189,7 +246,8 @@ public enum MeetingMinutesGenerator {
             guard !term.canonical.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw TranscriptionFailure("候选术语名称为空。") }
             return MinutesCandidateTerm(id: UUID().uuidString.lowercased(), canonical: term.canonical, aliases: term.aliases, note: term.note ?? "", references: term.citationIDs.compactMap { lookup[$0].map { citations[$0] } })
         }
-        let version = MeetingMinutesVersion(id: UUID().uuidString.lowercased(), sessionID: sessionID.lowercased(), parentID: nil, createdAt: Date(), language: language, provider: provider, model: model, sourceFingerprint: try fingerprint(citations), body: body, citations: citations, candidateTerms: candidates, usage: output.usage, elapsedSeconds: output.elapsedSeconds, partial: partial)
+        var version = MeetingMinutesVersion(id: UUID().uuidString.lowercased(), sessionID: sessionID.lowercased(), parentID: nil, createdAt: Date(), language: language, provider: provider, model: model, sourceFingerprint: try fingerprint(citations), body: body, citations: citations, candidateTerms: candidates, usage: output.usage, elapsedSeconds: output.elapsedSeconds, partial: partial)
+        version.editKind = "generate"
         try validate(version)
         return version
     }
@@ -223,6 +281,7 @@ public enum MeetingMinutesGenerator {
               [version.language, version.provider, version.model].allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }),
               version.elapsedSeconds.map({ $0.isFinite && $0 >= 0 }) ?? true,
               version.usage.map({ $0.count <= 64 && $0.allSatisfy { $0.key.utf8.count <= 128 && $0.value >= 0 } }) ?? true,
+              version.reviewCitationIndices?.allSatisfy({ version.citations.indices.contains($0) }) ?? true,
               version.candidateTerms.count <= 2_000 else { throw TranscriptionFailure("纪要版本内容无效，已有内容已保留。") }
         let sources = Dictionary(uniqueKeysWithValues: version.citations.map { ($0.id, $0) })
         for term in version.candidateTerms {
@@ -277,7 +336,9 @@ public actor MeetingMinutesStore {
         var versions = try load(sessionID: version.sessionID)
         let parent = parentID ?? version.parentID
         guard versions.count < 256, !versions.contains(where: { $0.id == version.id }), parent.map({ id in versions.contains { $0.id == id } }) ?? true else { throw TranscriptionFailure("纪要父版本不存在、版本重复或数量超限。") }
-        let stored = MeetingMinutesVersion(id: version.id, sessionID: version.sessionID, parentID: parent, createdAt: version.createdAt, language: version.language, provider: version.provider, model: version.model, sourceFingerprint: version.sourceFingerprint, body: version.body, citations: version.citations, candidateTerms: version.candidateTerms, usage: version.usage, elapsedSeconds: version.elapsedSeconds, partial: version.partial)
+        var stored = MeetingMinutesVersion(id: version.id, sessionID: version.sessionID, parentID: parent, createdAt: version.createdAt, language: version.language, provider: version.provider, model: version.model, sourceFingerprint: version.sourceFingerprint, body: version.body, citations: version.citations, candidateTerms: version.candidateTerms, usage: version.usage, elapsedSeconds: version.elapsedSeconds, partial: version.partial)
+        stored.reviewCitationIndices = version.reviewCitationIndices
+        stored.editKind = version.editKind
         try MeetingMinutesGenerator.validate(stored)
         versions.append(stored)
         let encoder = JSONEncoder()
@@ -289,9 +350,60 @@ public actor MeetingMinutesStore {
     }
 
     @discardableResult
-    public func edit(sessionID: String, body: String, parentID: String) throws -> MeetingMinutesVersion {
-        guard let parent = try load(sessionID: sessionID).first(where: { $0.id == parentID }) else { throw TranscriptionFailure("找不到要编辑的纪要版本。") }
-        let version = MeetingMinutesVersion(id: UUID().uuidString.lowercased(), sessionID: parent.sessionID, parentID: parent.id, createdAt: Date(), language: parent.language, provider: parent.provider, model: parent.model, sourceFingerprint: parent.sourceFingerprint, body: body, citations: parent.citations, candidateTerms: parent.candidateTerms, usage: parent.usage, elapsedSeconds: parent.elapsedSeconds, partial: parent.partial)
+    public func edit(sessionID: String, body: String, parentID: String, draftRevision: UUID? = nil) throws -> MeetingMinutesVersion {
+        let versions = try load(sessionID: sessionID)
+        let id = (draftRevision ?? UUID()).uuidString.lowercased()
+        if draftRevision != nil, let published = versions.first(where: { $0.id == id }) {
+            guard published.parentID == parentID, published.body == body else {
+                throw TranscriptionFailure("草稿修订与已保存的版本冲突。")
+            }
+            return published
+        }
+        guard let parent = versions.first(where: { $0.id == parentID }) else {
+            throw TranscriptionFailure("找不到所选纪要版本。")
+        }
+        return try appendChild(of: parent, body: body, citations: parent.citations, review: parent.reviewAfterEditing(body), kind: body == parent.body ? "restore" : "edit", id: id)
+    }
+
+    public func relinkCitation(sessionID: String, parentID: String, index: Int, to current: TranscriptCitation) throws -> MeetingMinutesVersion {
+        let parent = try version(sessionID: sessionID, id: parentID)
+        guard parent.citations.indices.contains(index), MeetingMinutesVersion.citationIndices(in: parent.body).contains(index),
+              current.sessionID.flatMap(UUID.init(uuidString:)) == UUID(uuidString: sessionID) else {
+            throw TranscriptionFailure("引文与所选纪要版本或录音不匹配。")
+        }
+        var citations = parent.citations
+        let replacement: Int
+        if let existing = citations.firstIndex(where: { $0.id == current.id }) {
+            guard existing == index || citations[existing] == current else {
+                throw TranscriptionFailure("该段原文已有另一份引文，请先核对对应内容。")
+            }
+            citations[existing] = current
+            replacement = existing
+        } else {
+            citations.append(current)
+            replacement = citations.count - 1
+        }
+        let body = MeetingMinutesVersion.replacingReference(index, with: replacement, in: parent.body)
+        return try appendChild(of: parent, body: body, citations: citations, review: (parent.reviewCitationIndices ?? []).filter { $0 != index }, kind: "relink")
+    }
+
+    private func version(sessionID: String, id: String) throws -> MeetingMinutesVersion {
+        guard let version = try load(sessionID: sessionID).first(where: { $0.id == id }) else {
+            throw TranscriptionFailure("找不到所选纪要版本。")
+        }
+        return version
+    }
+
+    private func appendChild(of parent: MeetingMinutesVersion, body: String, citations: [TranscriptCitation], review: [Int], kind: String,
+                             id: String = UUID().uuidString.lowercased()) throws -> MeetingMinutesVersion {
+        let byID = Dictionary(uniqueKeysWithValues: citations.map { ($0.id, $0) })
+        let terms = parent.candidateTerms.map { term in
+            MinutesCandidateTerm(id: term.id, canonical: term.canonical, aliases: term.aliases, note: term.note,
+                                 references: term.references.map { byID[$0.id] ?? $0 })
+        }
+        var version = MeetingMinutesVersion(id: id, sessionID: parent.sessionID, parentID: parent.id, createdAt: Date(), language: parent.language, provider: parent.provider, model: parent.model, sourceFingerprint: try MeetingMinutesGenerator.fingerprint(citations), body: body, citations: citations, candidateTerms: terms, usage: parent.usage, elapsedSeconds: parent.elapsedSeconds, partial: parent.partial)
+        version.reviewCitationIndices = review.isEmpty ? nil : review
+        version.editKind = kind
         return try append(version)
     }
 

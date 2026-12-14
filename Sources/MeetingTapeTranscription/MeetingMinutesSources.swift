@@ -8,6 +8,19 @@ public struct MeetingMinutesSources: Sendable {
 
     public static func load(_ sessionID: String, store: TranscriptionStore? = nil, captions: LiveCaptionStore = LiveCaptionStore()) throws -> Self {
         let snapshot = try TranscriptExportSnapshot.load(sessionID, store: store, captions: captions, includeContent: false)
+        return try collect(sessionID, snapshot: snapshot)
+    }
+
+    public static func forReview(_ sessionID: String, recordingPath: String, legacyTaskIDs: Set<String>, expected: TranscriptionTask?) throws -> Self {
+        let snapshot = try TranscriptExportSnapshot.loadMeeting(sessionID, title: "", recordingPath: recordingPath, legacyTaskIDs: legacyTaskIDs)
+        let latest = snapshot.versions.first(where: { $0.task != nil })?.task
+        guard latest?.id == expected?.id, latest?.primaryModel == expected?.primaryModel else {
+            throw TranscriptionFailure("转写版本有变化，更新后请重新核对。")
+        }
+        return try collect(sessionID, snapshot: snapshot, taskID: latest?.id)
+    }
+
+    private static func collect(_ sessionID: String, snapshot: TranscriptExportSnapshot, taskID: String? = nil) throws -> Self {
         var citations: [TranscriptCitation] = []
         var complete = false
         var missing: [String] = []
@@ -17,7 +30,7 @@ public struct MeetingMinutesSources: Sendable {
             let id = "s-" + SHA256.hash(data: identity).prefix(8).map { String(format: "%02x", $0) }.joined()
             citations.append(TranscriptCitation(id: id, sessionID: sessionID, versionID: versionID, model: model, source: source, segmentID: segmentID, revision: revision, start: start, end: end, text: text))
         }
-        for version in snapshot.versions {
+        for version in snapshot.versions where taskID == nil || version.task?.id == taskID {
             if let result = version.result {
                 if !result.partial, result.unavailableSources.isEmpty, version.run?.state == .succeeded { complete = true }
                 for segment in result.segments {
