@@ -1,5 +1,4 @@
 import Observation
-import AVFoundation
 import Foundation
 import MeetingTapeCore
 
@@ -31,10 +30,12 @@ struct RecordingItem: Codable, Identifiable, Equatable, Sendable {
     }
     var title: String
     var starred = false
+    var removedAt: Date?
+    var legacyTaskIDs: Set<String>?
     private var cachedDate: Date
 
     private enum CodingKeys: String, CodingKey {
-        case snapshot, title, starred
+        case snapshot, title, starred, removedAt, legacyTaskIDs
     }
 
     init(snapshot: SessionSnapshot, title: String, starred: Bool = false) {
@@ -50,6 +51,8 @@ struct RecordingItem: Codable, Identifiable, Equatable, Sendable {
         let title = try container.decode(String.self, forKey: .title)
         let starred = try container.decodeIfPresent(Bool.self, forKey: .starred) ?? false
         self.init(snapshot: snapshot, title: title, starred: starred)
+        legacyTaskIDs = try container.decodeIfPresent(Set<String>.self, forKey: .legacyTaskIDs)
+        removedAt = try container.decodeIfPresent(Date.self, forKey: .removedAt)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -57,40 +60,15 @@ struct RecordingItem: Codable, Identifiable, Equatable, Sendable {
         try container.encode(snapshot, forKey: .snapshot)
         try container.encode(title, forKey: .title)
         try container.encode(starred, forKey: .starred)
+        try container.encodeIfPresent(legacyTaskIDs, forKey: .legacyTaskIDs)
+        try container.encodeIfPresent(removedAt, forKey: .removedAt)
     }
 
     var id: String { snapshot.outputPath ?? snapshot.sessionID }
+    var reviewID: String { snapshot.sessionID.lowercased() + "\n" + snapshot.startedAt }
     var url: URL { URL(fileURLWithPath: id) }
     var date: Date { cachedDate }
     var exists: Bool { FileManager.default.fileExists(atPath: id) }
-}
-
-struct Waveform: Sendable {
-    var system: [Double] = []
-    var microphone: [Double] = []
-
-    static func read(_ url: URL) throws -> Waveform {
-        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
-        guard file.length > 0, file.processingFormat.channelCount >= 2,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 2048) else {
-            throw DesktopFailure(message: "无法读取双声道录音。")
-        }
-        var result = Waveform()
-        for index in 0..<160 {
-            try Task.checkCancellation()
-            file.framePosition = AVAudioFramePosition(Double(file.length - 1) * Double(index) / 160)
-            try file.read(into: buffer, frameCount: AVAudioFrameCount(min(2048, file.length - file.framePosition)))
-            guard let channels = buffer.floatChannelData else { continue }
-            var levels = [0.0, 0.0]
-            for channel in 0..<2 {
-                var peak: Float = 0
-                for frame in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channels[channel][frame])) }
-                levels[channel] = Double(peak)
-            }
-            result.system.append(levels[0]); result.microphone.append(levels[1])
-        }
-        return result
-    }
 }
 
 actor LibraryFiles {
@@ -145,9 +123,38 @@ func meterHeight(_ level: Double) -> Double {
 
 @Observable @MainActor
 final class LibraryStore {
-    var records: [RecordingItem] = [] { didSet { rebuildVisibleRecords() } }
-    var selectedID: String?
-    var query = "" { didSet { if query != oldValue { rebuildVisibleRecords() } } }
+    private var storedRecords: [RecordingItem] = []
+    var records: [RecordingItem] {
+        get { storedRecords }
+        set { replaceRecords(newValue) }
+    }
+    private var selection: LibrarySelection?
+    var selectedID: String? {
+        get { selection?.id }
+        set { select(newValue) }
+    }
+    var selectionToken: UUID? { selection?.token }
+    @ObservationIgnored var onSelectionChange: ((RecordingItem?, UUID?) -> Void)?
+
+    private var contentIDs: Set<String> = []
+    var matchingContentIDs: Set<String> {
+        get { contentIDs }
+        set {
+            guard newValue != contentIDs else { return }
+            contentIDs = newValue
+            if !query.isEmpty { rebuildVisibleRecords() }
+        }
+    }
+    var pendingItemIDs: Set<String> = [] {
+        didSet { if filter == "tasks", pendingItemIDs != oldValue { rebuildVisibleRecords() } }
+    }
+    var query = "" {
+        didSet {
+            guard query != oldValue else { return }
+            contentIDs.removeAll()
+            rebuildVisibleRecords()
+        }
+    }
     var filter = "all" { didSet { if filter != oldValue { rebuildVisibleRecords() } } }
     var readOnly = false
     private(set) var cachedVisibleRecords: [RecordingItem] = []
@@ -176,7 +183,11 @@ final class LibraryStore {
         }
     }
 
-    var selected: RecordingItem? { records.first { $0.id == selectedID } }
+    var selected: RecordingItem? {
+        let visible = visibleRecords
+        guard let selection else { return nil }
+        return visible.first { selection.matches($0) }
+    }
 
     var visibleRecords: [RecordingItem] {
         if filter == "today" {
@@ -189,12 +200,53 @@ final class LibraryStore {
         return cachedVisibleRecords
     }
 
-    func appendMissing(_ newItems: [RecordingItem]) {
-        guard !newItems.isEmpty else { return }
-        records.append(contentsOf: newItems)
+    func select(_ id: String?) {
+        let visible = visibleRecords
+        if let item = visible.first(where: { $0.id == id }) {
+            setSelection(item)
+        } else if selection == nil {
+            setSelection(visible.first)
+        }
     }
 
-    func rebuildVisibleRecords(now: Date = Date()) {
+    func stepSelection(_ delta: Int) {
+        let visible = visibleRecords
+        guard !visible.isEmpty, delta != 0 else { return }
+        guard let index = visible.firstIndex(where: { $0.id == selectedID }) else {
+            setSelection(visible.first)
+            return
+        }
+        let offset = max(-index, min(delta, visible.count - 1 - index))
+        setSelection(visible[index + offset])
+    }
+
+    func appendMissing(_ newItems: [RecordingItem], autoSelectIfEmpty: Bool = true) {
+        guard !newItems.isEmpty else {
+            if autoSelectIfEmpty, selection == nil { setSelection(visibleRecords.first) }
+            return
+        }
+        storedRecords.append(contentsOf: newItems)
+        rebuildVisibleRecords(autoSelectIfEmpty: autoSelectIfEmpty)
+    }
+
+    func relink(_ original: RecordingItem, to replacement: RecordingItem) {
+        guard let index = storedRecords.firstIndex(of: original) else { return }
+        let selected = selection?.matches(original) == true
+        storedRecords[index] = replacement
+        if contentIDs.remove(original.id) != nil { contentIDs.insert(replacement.id) }
+        var pending = pendingItemIDs
+        if pending.remove(original.id) != nil { pending.insert(replacement.id) }
+        if selected { setSelection(replacement) }
+        pendingItemIDs = pending
+        rebuildVisibleRecords()
+    }
+
+    func replaceRecords(_ items: [RecordingItem], autoSelectIfEmpty: Bool = true) {
+        storedRecords = items
+        rebuildVisibleRecords(autoSelectIfEmpty: autoSelectIfEmpty)
+    }
+
+    func rebuildVisibleRecords(now: Date = Date(), autoSelectIfEmpty: Bool = true) {
         if filter == "today" {
             let calendar = Calendar.current
             let startOfDay = calendar.startOfDay(for: now)
@@ -203,18 +255,32 @@ final class LibraryStore {
             validFrom = startOfDay
             validUntil = nextDay
             validTimeZone = calendar.timeZone
-            cachedVisibleRecords = records.filter { record in
-                record.date >= startOfDay && record.date < nextDay
-                    && (query.isEmpty || record.title.localizedCaseInsensitiveContains(query))
-            }.sorted { $0.date > $1.date }
         } else {
             validFrom = .distantPast
             validUntil = .distantFuture
             validTimeZone = nil
-            cachedVisibleRecords = records.filter { record in
-                (filter != "starred" || record.starred)
-                    && (query.isEmpty || record.title.localizedCaseInsensitiveContains(query))
-            }.sorted { $0.date > $1.date }
         }
+        cachedVisibleRecords = records.filter { record in
+            guard record.removedAt == nil else { return false }
+            guard query.isEmpty || contentIDs.contains(record.id) || record.title.localizedCaseInsensitiveContains(query) else {
+                return false
+            }
+            switch filter {
+            case "today": return record.date >= validFrom && record.date < validUntil
+            case "starred": return record.starred
+            case "tasks": return pendingItemIDs.contains(record.id)
+            default: return true
+            }
+        }.sorted { $0.date > $1.date }
+
+        if let selection, cachedVisibleRecords.contains(where: { selection.matches($0) }) { return }
+        setSelection(selection != nil || autoSelectIfEmpty ? cachedVisibleRecords.first : nil)
+    }
+
+    private func setSelection(_ item: RecordingItem?) {
+        if let item, selection?.matches(item) == true { return }
+        if item == nil && selection == nil { return }
+        selection = item.map(LibrarySelection.init)
+        onSelectionChange?(item, selection?.token)
     }
 }

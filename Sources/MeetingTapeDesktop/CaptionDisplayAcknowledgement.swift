@@ -35,7 +35,7 @@ struct CaptionDisplayAcknowledgement: NSViewRepresentable {
         override func draw(_ dirtyRect: NSRect) {
             super.draw(dirtyRect)
             guard acknowledgedToken != token, window?.isVisible == true,
-                  !visibleRect.intersection(bounds).isEmpty else { return }
+                  !visibleRect.intersection(dirtyRect).isEmpty else { return }
             acknowledgedToken = token
             onDisplay(Date(), ProcessInfo.processInfo.systemUptime)
         }

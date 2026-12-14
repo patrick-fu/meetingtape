@@ -276,7 +276,7 @@ func endToEndFullDesktopLibraryLaunchScrollPlaybackMinutesCaptionsAndHelper() as
     #expect(reloadedLib.first(where: { $0.id == audio0.path })?.title == "架构评审 · E2E 已验证")
 
     // 9. External transcription update on task1 wakes DirectoryWatcher & updates slot without stale comparison!
-    let detail0 = model.detailState.entry(for: audio0.path)
+    let detail0 = model.detailState.entry(for: seededRecords[0].reviewID)
     detail0.expandedSegmentIDs = [0, 42]
     detail0.minutesEditing = true
     detail0.minutesDraft = "保留中的纪要草稿"
@@ -294,8 +294,8 @@ func endToEndFullDesktopLibraryLaunchScrollPlaybackMinutesCaptionsAndHelper() as
     await model.transcription.prepareComparison(for: task1ID, activeModel: .qwen)
     #expect(model.transcription.comparison(for: task1ID, activeModel: .qwen).differingIDs.isEmpty)
     model.select(audio0.path)
-    #expect(model.detailState.entry(for: audio0.path).expandedSegmentIDs == [0, 42])
-    #expect(model.detailState.entry(for: audio0.path).minutesDraft == "保留中的纪要草稿")
+    #expect(model.detailState.entry(for: seededRecords[0].reviewID).expandedSegmentIDs == [0, 42])
+    #expect(model.detailState.entry(for: seededRecords[0].reviewID).minutesDraft == "保留中的纪要草稿")
 
     // 10. Render Light & Dark LibraryView screenshots if artifacts dir is requested.
     if let artifactsDir = ProcessInfo.processInfo.environment["MEETINGTAPE_E2E_ARTIFACTS_DIR"], !artifactsDir.isEmpty {

@@ -110,3 +110,56 @@ func minutesModelProducesCitedDecisionsFromIndependentTranscripts() async throws
     #expect(sources.partial)
     #expect(sources.missingIntervals == ["合并音源 00:00:10–00:00:30"])
 }
+
+@Test func minutesRelinkKeepsOriginalEvidenceAndDraftSaveIsIdempotent() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-minutes-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = MeetingMinutesStore(directory: directory)
+    let sessionID = UUID().uuidString.lowercased()
+    let original = try await MeetingMinutesGenerator.generate(sessionID: sessionID, citations: [minutesSource], partial: false, provider: "synthetic", model: "fixture", language: "zh") { _, _ in
+        MinutesGenerationOutput(content: minutesFixture())
+    }
+    try await store.append(original)
+    let body = original.body.replacingOccurrences(of: "确定交付时间", with: "改为周六交付")
+    let draftRevision = UUID()
+    let edited = try await store.edit(sessionID: sessionID, body: body, parentID: original.id, draftRevision: draftRevision)
+    #expect(edited.reviewCitationIndices == [0])
+    #expect(edited.citations == original.citations)
+    #expect(try await store.edit(sessionID: sessionID, body: body, parentID: original.id, draftRevision: draftRevision) == edited)
+
+    var current = minutesSource
+    current.id = "current"
+    current.sessionID = sessionID
+    current.revision = "revision-2"
+    current.text = "周六交付。"
+    let linked = try await store.relinkCitation(sessionID: sessionID, parentID: edited.id, index: 0, to: current)
+    #expect(linked.reviewCitationIndices == nil)
+    #expect(linked.citations == [minutesSource, current])
+    #expect(Set(MeetingMinutesVersion.citationIndices(in: linked.body)) == [1])
+    #expect(try await store.load(sessionID: sessionID) == [original, edited, linked])
+    var refreshed = minutesSource
+    refreshed.sessionID = sessionID
+    refreshed.text = "同一片段更新后的原话。"
+    let migrated = try await store.relinkCitation(sessionID: sessionID, parentID: edited.id, index: 0, to: refreshed)
+    #expect(migrated.citations == [refreshed])
+    #expect(migrated.candidateTerms.flatMap(\.references).allSatisfy { $0 == refreshed })
+    #expect(migrated.editKind == "relink")
+    #expect(try await store.load(sessionID: sessionID).first == original)
+}
+
+@Test func checkingAPlainTaskKeepsItsFollowingQuoteVerified() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = MeetingMinutesStore(directory: directory)
+    let session = UUID().uuidString.lowercased()
+    let body = "## 待办\n确认时间\n  > 周五交付 [1](#minutes-ref-1)"
+    let original = MeetingMinutesVersion(id: UUID().uuidString.lowercased(), sessionID: session, parentID: nil,
+        createdAt: Date(), language: "zh", provider: "synthetic", model: "fixture",
+        sourceFingerprint: try MeetingMinutesGenerator.fingerprint([minutesSource]), body: body,
+        citations: [minutesSource], candidateTerms: [], usage: nil, elapsedSeconds: nil, partial: false)
+    try await store.append(original)
+    let checked = try await store.edit(sessionID: session, body: body.replacingOccurrences(of: "确认时间", with: "- [x] 确认时间"), parentID: original.id)
+    #expect(checked.reviewCitationIndices == nil)
+    let changed = try await store.edit(sessionID: session, body: body.replacingOccurrences(of: "确认时间", with: "延迟交付"), parentID: original.id)
+    #expect(changed.reviewCitationIndices == [0])
+}

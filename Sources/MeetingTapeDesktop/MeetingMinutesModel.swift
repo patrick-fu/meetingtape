@@ -45,6 +45,16 @@ private struct MinutesRunFiles {
 final class MeetingMinutesModel {
     private(set) var revision = 0
     private(set) var busySessionIDs: Set<String> = []
+    private(set) var savingSessions: Set<String> = []
+    func beginSaving(_ sessionID: String) -> Bool {
+        guard acceptingAutomatic, savingSessions.insert(sessionID).inserted else { return false }
+        notifyBusyIfChanged()
+        return true
+    }
+    func endSaving(_ sessionID: String) {
+        savingSessions.remove(sessionID)
+        notifyBusyIfChanged()
+    }
     private(set) var errors: [String: String] = [:]
     @ObservationIgnored let store = MeetingMinutesStore()
     @ObservationIgnored let terms = ConfirmedTermStore()
@@ -66,7 +76,7 @@ final class MeetingMinutesModel {
         transcription.onTasksChange = { [weak self] tasks in self?.considerAutomatic(tasks) }
     }
 
-    var busy: Bool { !jobs.isEmpty || !preparations.isEmpty }
+    var busy: Bool { !jobs.isEmpty || !preparations.isEmpty || !savingSessions.isEmpty }
     private func notifyBusyIfChanged() {
         let current = busy
         guard lastReportedBusy != current else { return }
@@ -127,8 +137,14 @@ final class MeetingMinutesModel {
         catch { errors[sessionID] = error.localizedDescription; throw error }
     }
 
-    func edit(sessionID: String, body: String, parentID: String) async throws -> MeetingMinutesVersion {
-        let version = try await store.edit(sessionID: sessionID, body: body, parentID: parentID)
+    func edit(sessionID: String, body: String, parentID: String, draftRevision: UUID? = nil) async throws -> MeetingMinutesVersion {
+        let version = try await store.edit(sessionID: sessionID, body: body, parentID: parentID, draftRevision: draftRevision)
+        revision += 1
+        return version
+    }
+
+    func relinkCitation(sessionID: String, parentID: String, index: Int, to citation: TranscriptCitation) async throws -> MeetingMinutesVersion {
+        let version = try await store.relinkCitation(sessionID: sessionID, parentID: parentID, index: index, to: citation)
         revision += 1
         return version
     }
@@ -209,5 +225,35 @@ final class MeetingMinutesModel {
             }
         }
         revision += 1
+    }
+}
+
+struct MinutesReviewSources: Sendable {
+    let current: [TranscriptCitation]
+    let currentByID: [String: TranscriptCitation]
+
+    init(item: RecordingItem, task: TranscriptionTask?) throws {
+        let active = try MeetingMinutesSources.forReview(item.snapshot.sessionID, recordingPath: item.id,
+                                                        legacyTaskIDs: item.legacyTaskIDs ?? [], expected: task).citations
+        let mainID = task.map { $0.id + ":" + $0.primaryModel.rawValue }
+        let preferred = active.filter { $0.versionID == mainID }
+        current = preferred.isEmpty ? active : preferred
+        currentByID = Dictionary(active.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func alternatives(for old: TranscriptCitation) -> [TranscriptCitation] {
+        let candidates = current.filter {
+            $0.source == old.source && $0.start <= old.end && old.start <= $0.end
+        }.sorted {
+            let first = abs($0.start - old.start) + abs($0.end - old.end)
+            let second = abs($1.start - old.start) + abs($1.end - old.end)
+            if first == second {
+                if $0.start == $1.start { return $0.id < $1.id }
+                return $0.start < $1.start
+            }
+            return first < second
+        }
+        if candidates.isEmpty, let original = currentByID[old.id] { return [original] }
+        return Array(candidates.prefix(5))
     }
 }

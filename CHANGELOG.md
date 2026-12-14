@@ -1,5 +1,16 @@
 # Change Log
 
+## v0.5.0 — 2026-12-15
+
+- Search recording titles, transcripts and meeting notes together. Filter by open action items, including plain lines and numbered lists under Action items. Restore removed recordings or reconnect missing audio without losing the meeting.\
+  在资料库中一起搜索标题、转写和纪要。按待办筛选时，也能找到「待办事项」下的普通段落和编号列表。移出的会议可以恢复，录音文件搬家后可以重新关联。
+- Keep drafts across meetings and restarts. Follow a citation to the original words, listen back, and save corrections as a new version. Markdown exports flag older drafts and identify other versions in the appendix.\
+  跨会议、重启后保留纪要草稿。从引文跳到原话回听，修订后另存新版本。导出 Markdown 时，旧稿会显示提醒，附录会标明各版来源和核对状态。
+- Choose local or cloud speech recognition during setup. Check what translation needs and see when automatic meeting notes still need a model. Settings now group recording, captions, transcription and export options by task.\
+  首次使用时可选择本地或云端语音识别，查看翻译所需的配置，并在自动纪要缺少模型时得到提醒。设置按录音、字幕、转写和导出等用途分区。
+- See which audio source was interrupted in the floating panel. Read bilingual captions with matching timestamps, review earlier lines, and return to the latest caption.\
+  悬浮窗会分开提示麦克风和系统音频中断。可按时间对照双语字幕，回看之前的内容，再回到最新一句。
+
 ## v0.4.6 — 2026-12-14
 
 - Improve desktop scrolling and search responsiveness by isolating library, detail, and transcription observation state, caching filtered sidebar rows and date formatting, off-loading transcript comparison and segment lookup to background tasks, and precomputing detail row rendering.\

@@ -25,8 +25,14 @@ final class LiveCaptionModel {
     @ObservationIgnored var onInstallingLocalChange: (() -> Void)?
     @ObservationIgnored var onSessionJobsChange: (() -> Void)?
     private(set) var localInstallationMessage: String?
-    private(set) var lagSeconds = 0.0
+    private(set) var health = LiveCaptionHealth()
+    private(set) var recognitionStopped = false
+    private(set) var recognitionMessage: String?
+    private var storageMessage: String?
+    private var archiveStorageMessage: String?
+    private(set) var sessionID: String?
     private(set) var segments: [LiveCaptionSegment] = []
+    private(set) var latest: LiveCaptionSegment?
     private(set) var message: String?
     private(set) var connecting = false
     private(set) var archiveRevision = 0
@@ -58,7 +64,6 @@ final class LiveCaptionModel {
     }
     @ObservationIgnored private var backgroundFlushError: BackgroundFlushError?
     @ObservationIgnored private var controls: Task<Void, Never>?
-    @ObservationIgnored private var failedSource = false
     @ObservationIgnored private var displayWrites: Task<Void, Never>?
     private var retrying: Int?
 
@@ -76,7 +81,7 @@ final class LiveCaptionModel {
         }
     }
 
-    var sessionID: String? { snapshot?.sessionID }
+    var presentationStorageMessage: String? { archiveStorageMessage ?? storageMessage }
 
     func hasActiveJob(for sessionID: String) -> Bool {
         jobs.values.contains { $0.sessionID == sessionID }
@@ -92,15 +97,27 @@ final class LiveCaptionModel {
         }
     }
     var anyEnabled: Bool { enabled || translationEnabled }
-    var latest: LiveCaptionSegment? { segments.max { $0.end == $1.end ? $0.start < $1.start : $0.end < $1.end } }
-    var compactHeight: CGFloat { !anyEnabled ? 39 : enabled && translationEnabled ? (latest.map { $0.text.count + ($0.targetText?.count ?? 0) > 75 } == true ? 120 : 106) : 73 }
+    var compactShowsOriginal: Bool {
+        enabled || (translationEnabled && latest.map {
+            !$0.text.isEmpty && ($0.translation?.state == .failed || $0.translation?.state == .interrupted)
+        } == true)
+    }
+
+    var compactHeight: CGFloat {
+        guard anyEnabled else { return 54 }
+        let size = SettingsTextSize(rawValue: UserDefaults.standard.string(forKey: SettingsTextSize.captionsKey) ?? "") ?? .standard
+        return compactShowsOriginal && translationEnabled ? 158 + size.increase * 6 : 120 + size.increase * 3
+    }
+    var lagSeconds: Double { health.recognitionLag }
+    var reconnecting: Bool { retrying != nil }
+    var hasRecognitionFailure: Bool { recognitionStopped || !health.failedSources.isEmpty || recognitionMessage != nil }
     var currentLine: String {
         guard anyEnabled else { return "" }
         if let last = latest {
             if enabled, !last.text.isEmpty { return last.text }
             if let text = last.targetText { return text }
         }
-        if message != nil { return "字幕暂不可用" }
+        if hasRecognitionFailure, !connecting, !reconnecting { return "字幕暂不可用" }
         return connecting ? "正在连接字幕…" : "正在聆听…"
     }
     var translationLine: String {
@@ -110,14 +127,25 @@ final class LiveCaptionModel {
         case .pending: return value.text.map { $0 + " · 更新中" } ?? "正在翻译…"
         case .failed: return value.text.map { $0 + " · 更新失败" } ?? "翻译暂不可用"
         case .interrupted: return value.text.map { $0 + " · 未完成" } ?? "翻译未完成"
-        case .sameLanguage: return enabled ? "无需翻译" : value.text ?? "无需翻译"
+        case .sameLanguage: return enabled ? "无需翻译" : latest?.targetText ?? "无需翻译"
         case .translated: return value.text ?? ""
         }
     }
-    var finalText: String {
-        segments.filter(\.final).map(\.plainText).joined(separator: "\n")
+    var hasFinalText: Bool {
+        segments.contains { $0.final && !Self.finalText($0).isEmpty }
     }
-    var canRetry: Bool { anyEnabled && active && retrying == nil && (current == nil || failedSource) && jobs.count < 4 }
+
+    var finalText: String {
+        segments.lazy.filter(\.final).map(Self.finalText).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    private nonisolated static func finalText(_ segment: LiveCaptionSegment) -> String {
+        switch segment.translation?.state {
+        case .translated, .sameLanguage: segment.plainText
+        default: segment.text
+        }
+    }
+    var canRetry: Bool { anyEnabled && active && retrying == nil && (current == nil || !health.failedSources.isEmpty) && jobs.count < 4 }
     private var active: Bool { snapshot.map { [.starting, .recording, .interrupted].contains($0.state) } ?? false }
     private var options: SubtitleOptions {
         var value = SubtitleOptions()
@@ -141,16 +169,25 @@ final class LiveCaptionModel {
     func observe(_ value: SessionSnapshot?, fromStart: Bool = false) {
         guard let value else {
             snapshot = nil
+            if sessionID != nil { sessionID = nil }
             terminalRecorded = false
             terminalRecordInFlight = false
             retireCurrent()
             return
         }
         let changed = snapshot?.sessionID != value.sessionID
-        snapshot = value; observedAt = ProcessInfo.processInfo.systemUptime
+        snapshot = value
+        observedAt = ProcessInfo.processInfo.systemUptime
         if changed {
+            sessionID = value.sessionID
             retireCurrent()
             segments = []
+            latest = nil
+            health = LiveCaptionHealth()
+            recognitionStopped = false
+            recognitionMessage = nil
+            storageMessage = nil
+            archiveStorageMessage = nil
             message = nil
             backgroundFlushError = nil
             acceptedRevision = 0
@@ -191,18 +228,21 @@ final class LiveCaptionModel {
         guard value != translationEnabled else { return }
         if value, !anyEnabled, !confirmCloudASR() { return }
         translationEnabled = value; UserDefaults.standard.set(value, forKey: "liveTranslationEnabled")
+        health.beginTranslation(at: Date())
         reconfigure()
     }
 
     func setTargetLanguage(_ value: String) {
         guard value != targetLanguage, SubtitleLanguage.identifiers.contains(value) else { return }
         targetLanguage = value; UserDefaults.standard.set(value, forKey: "liveTargetLanguage")
+        health.beginTranslation(at: Date())
         reconfigure()
     }
 
     func setProvider(_ value: SubtitleTranslationProvider) {
         guard value != provider else { return }
         provider = value; UserDefaults.standard.set(value.rawValue, forKey: "liveTranslationProvider")
+        health.beginTranslation(at: Date())
         reconfigure()
     }
 
@@ -226,7 +266,7 @@ final class LiveCaptionModel {
     private func confirmCloudASR(force: Bool = false) -> Bool {
         if !force, recognitionProvider == .senseVoice {
             do { _ = try LocalLiveRuntime().installation(); return true }
-            catch { message = error.localizedDescription; return false }
+            catch { recognitionMessage = error.localizedDescription; message = error.localizedDescription; onResize?(); return false }
         }
         let alert = NSAlert()
         alert.messageText = "开启实时语音识别？"
@@ -238,7 +278,7 @@ final class LiveCaptionModel {
     private func reconfigure() {
         if snapshot != nil { recordControls(at: now, flushImmediately: true) }
         if anyEnabled, active { start(at: now) }
-        else { retireCurrent(); message = nil }
+        else { retireCurrent(); recognitionStopped = false; recognitionMessage = nil; message = nil }
         onResize?()
     }
 
@@ -246,15 +286,24 @@ final class LiveCaptionModel {
         guard canRetry else { return }
         if let current, let service = jobs[current]?.service {
             let time = now
+            let failedIDs = Set(health.connections.values.filter { $0.state == "failed" }.map(\.id))
             retrying = current
+            onResize?()
             Task { [weak self] in
                 let resumed = await service.retryFailed(at: time)
                 guard let self, self.current == current, self.active, self.anyEnabled else { return }
                 self.retrying = nil
-                if resumed { self.failedSource = false }
-                else { self.start(at: self.now) }
+                if resumed {
+                    self.health.retireConnections(failedIDs)
+                    self.recognitionMessage = nil
+                } else if !self.health.connections.values.contains(where: { ["starting", "connecting", "running"].contains($0.state) }) {
+                    self.start(at: self.now)
+                }
+                self.onResize?()
             }
-        } else { start(at: now) }
+        } else {
+            start(at: now)
+        }
     }
 
     @discardableResult func shutdown(preserveTranslations: Bool = false) async -> Bool {
@@ -303,8 +352,10 @@ final class LiveCaptionModel {
                     self.terminalRecorded = true
                     self.terminalRecordInFlight = false
                 }
-                if self.message?.hasPrefix("字幕覆盖记录未保存：") == true {
+                if self.storageMessage?.hasPrefix("字幕覆盖记录未保存：") == true {
                     self.message = self.activeBackgroundFlushErrorMessage
+                    self.storageMessage = self.activeBackgroundFlushErrorMessage
+                    self.onResize?()
                 }
             } catch {
                 guard let self, self.snapshot?.sessionID == sessionID else { return }
@@ -313,6 +364,8 @@ final class LiveCaptionModel {
                     self.terminalRecordInFlight = false
                 }
                 self.message = "字幕覆盖记录未保存：\(error.localizedDescription)"
+                self.storageMessage = self.message
+                self.onResize?()
             }
         }
     }
@@ -326,11 +379,15 @@ final class LiveCaptionModel {
             let formatted = "实时字幕后台保存失败：\(errorMessage)"
             backgroundFlushError = BackgroundFlushError(sessionID: sessionID, message: formatted)
             message = formatted
+            storageMessage = formatted
+            onResize?()
         } else if let previous = backgroundFlushError,
                   previous.sessionID.caseInsensitiveCompare(sessionID) == .orderedSame {
             backgroundFlushError = nil
-            if message == previous.message {
-                message = nil
+            if message == previous.message { message = nil }
+            if storageMessage == previous.message {
+                storageMessage = nil
+                onResize?()
             }
         }
     }
@@ -345,19 +402,28 @@ final class LiveCaptionModel {
     private func start(at offset: Double) {
         guard let starting = snapshot else { return }
         retireCurrent()
-        guard jobs.count < 4 else { message = "前几段字幕正在收尾，稍后可重连；录音继续。"; return }
+        guard jobs.count < 4 else {
+            recognitionMessage = "前几段字幕正在收尾，稍后可重连。"
+            message = recognitionMessage
+            onResize?()
+            return
+        }
         revision += 1
         let id = revision
         let barriers = jobs.values.filter { $0.sessionID == starting.sessionID }.map(\.task)
         let controls = self.controls
         current = id; connecting = true; message = nil
-        failedSource = false
+        recognitionStopped = false
+        recognitionMessage = nil
+        health.beginRecognition(at: offset)
+        onResize?()
         let task = Task { [weak self] in
             for previous in barriers { await previous.value }
             await controls?.value
             guard let self else { return }
             guard !Task.isCancelled, let value = self.snapshot, value.sessionID == starting.sessionID else { self.finished(id, document: nil); return }
             let begin = offset == 0 && barriers.isEmpty ? 0 : max(offset, self.now)
+            self.health.beginRecognition(at: begin)
             let queue: CaptionTranslationQueue
             if let existing = self.translationQueues[value.sessionID] { queue = existing }
             else {
@@ -377,14 +443,19 @@ final class LiveCaptionModel {
 
     func refreshArchive() { archiveRevision += 1 }
 
-    func acknowledgeDisplay(_ segment: LiveCaptionSegment, original: Bool, translation: Bool, at date: Date, uptime: Double) {
-        guard let sessionID = snapshot?.sessionID else { return }
+    func acknowledgeDisplay(_ segment: LiveCaptionSegment, sessionID: String, original: Bool, translation: Bool, at date: Date, uptime: Double) {
+        guard sessionID == snapshot?.sessionID else { return }
         let previous = displayWrites
         displayWrites = Task {
             await previous?.value
             do {
                 if try await store.acknowledgeDisplay(sessionID, segmentID: segment.id, revision: segment.revision, original: original, translation: translation, at: date, uptime: uptime) { archiveRevision += 1 }
-            } catch { message = "字幕显示统计未保存：\(error.localizedDescription)" }
+            } catch {
+                guard sessionID == snapshot?.sessionID else { return }
+                message = "字幕显示统计未保存：\(error.localizedDescription)"
+                storageMessage = message
+                onResize?()
+            }
         }
     }
 
@@ -406,22 +477,36 @@ final class LiveCaptionModel {
         if value.translationJobs.contains(where: { runs.contains($0.runID) && ($0.state == .queued || $0.state == .running) }) { pendingTranslationSessions.insert(value.sessionID) }
         else { pendingTranslationSessions.remove(value.sessionID) }
         hasPendingTranslations = !pendingTranslationSessions.isEmpty
-        guard value.sessionID == snapshot?.sessionID, value.updateRevision >= acceptedRevision else { return }
-        let height = compactHeight
-        acceptedRevision = value.updateRevision
-        segments = value.segments; message = value.message ?? activeBackgroundFlushErrorMessage
-        if compactHeight != height { onResize?() }
+        acceptArchive(value)
     }
 
     private func accept(_ value: LiveCaptionArchive, id: Int) {
-        guard id == current, value.updateRevision >= acceptedRevision else { return }
-        let height = compactHeight
-        acceptedRevision = value.updateRevision
+        guard id == current else { return }
+        acceptArchive(value, fromRecognition: true)
+    }
+
+    private func acceptArchive(_ value: LiveCaptionArchive, fromRecognition: Bool = false) {
+        guard value.sessionID == snapshot?.sessionID, value.updateRevision >= acceptedRevision else { return }
         let sources = (snapshot?.recognitionMode ?? .merged).sources
-        failedSource = sources.contains { source in value.connections.last(where: { $0.source == source })?.state == "failed" }
-        segments = value.segments; message = value.message ?? activeBackgroundFlushErrorMessage; connecting = false
-        lagSeconds = value.connections.filter { $0.state == "running" }.compactMap(\.lagSeconds).max() ?? 0
-        if compactHeight != height { onResize?() }
+        acceptedRevision = value.updateRevision
+        segments = value.segments
+        latest = segments.max { $0.end == $1.end ? $0.start < $1.start : $0.end < $1.end }
+        message = value.message ?? activeBackgroundFlushErrorMessage
+        health.update(value, sources: sources, translationOptions: options, runID: translationQueues[value.sessionID]?.runID)
+        if let detail = value.message, detail.contains("未保存") || detail.hasPrefix("无法读取已有字幕") {
+            archiveStorageMessage = detail
+        } else {
+            archiveStorageMessage = nil
+        }
+        if fromRecognition {
+            connecting = false
+            if let detail = value.message, value.connections.isEmpty, !detail.hasPrefix("无法读取已有字幕") {
+                recognitionMessage = detail
+            } else {
+                recognitionMessage = nil
+            }
+        }
+        onResize?()
     }
 
     private func finished(_ id: Int, document: LiveCaptionArchive?) {
@@ -429,6 +514,8 @@ final class LiveCaptionModel {
         if id == current {
             if let document { accept(document, id: id) }
             current = nil; connecting = false; retrying = nil
+            recognitionStopped = active && anyEnabled
+            onResize?()
         }
         onSessionJobsChange?()
     }

@@ -1,6 +1,19 @@
 import Foundation
 
 public struct TranscriptExportVersion: Sendable, Identifiable {
+    public enum Kind: String, Sendable, CaseIterable, Identifiable {
+        case minutes, transcript, captions
+
+        public var id: Self { self }
+        public var title: String {
+            switch self {
+            case .minutes: "会议纪要"
+            case .transcript: "录后转写"
+            case .captions: "实时字幕"
+            }
+        }
+    }
+
     public let id: String
     public let title: String
     let task: TranscriptionTask?
@@ -10,6 +23,19 @@ public struct TranscriptExportVersion: Sendable, Identifiable {
     let minutes: MeetingMinutesVersion?
     fileprivate let unreadableLive: Bool
     public var exportable: Bool { !unreadableLive && (result != nil || live != nil || run?.state != .succeeded) }
+    public var editionLabel: String? {
+        guard let minutes else { return nil }
+        return minutes.originLabel + " · " + minutes.createdAt.formatted(date: .abbreviated, time: .shortened)
+    }
+    public var unreviewedCount: Int {
+        guard let minutes else { return 0 }
+        return Set(minutes.reviewCitationIndices ?? []).intersection(MeetingMinutesVersion.citationIndices(in: minutes.body)).count
+    }
+
+    public var kind: Kind { minutes != nil ? .minutes : task != nil ? .transcript : .captions }
+    public var hasReadableBody: Bool { minutes != nil || result != nil || live?.segments.isEmpty == false }
+    public var isPrimaryRun: Bool { run?.model == task?.primaryModel && task != nil }
+    public var hasCandidateTerms: Bool { minutes?.candidateTerms.isEmpty == false }
 
     public init(task: TranscriptionTask, run: TranscriptRun, result: TranscriptResult?) {
         id = task.id + ":" + run.model.rawValue
@@ -31,11 +57,22 @@ public struct TranscriptExportVersion: Sendable, Identifiable {
     }
 }
 
+public struct MeetingMarkdownOptions: Equatable, Sendable {
+    public var includeCitations = true
+    public var includeOtherMinutes = false
+    public var includeConfirmedTerms = false
+    public var includeCandidateTerms = false
+    public var includeStatistics = false
+
+    public init() {}
+}
+
 public struct TranscriptExportSnapshot: Sendable {
     public var title: String
     public let versions: [TranscriptExportVersion]
     public let duration: Double?
     public let confirmedTerms: [ConfirmedTerm]
+    public private(set) var loadWarnings: [String] = []
 
     public init(title: String, versions: [TranscriptExportVersion], duration: Double? = nil, confirmedTerms: [ConfirmedTerm] = [], sessionID: String? = nil) {
         self.title = title; self.versions = versions; self.duration = duration
@@ -47,12 +84,29 @@ public struct TranscriptExportSnapshot: Sendable {
     }
 
     public static func load(_ recording: String, title: String = "录音转写", store: TranscriptionStore? = nil, captions: LiveCaptionStore = LiveCaptionStore(), includeContent: Bool = true) throws -> Self {
+        try load(recording, title: title, store: store, captions: captions, includeContent: includeContent, recordingPath: nil)
+    }
+
+    public static func loadMeeting(_ sessionID: String, title: String, recordingPath: String, legacyTaskIDs: Set<String> = [], store: TranscriptionStore? = nil, captions: LiveCaptionStore = LiveCaptionStore()) throws -> Self {
+        try load(sessionID, title: title, store: store, captions: captions, includeContent: true, recordingPath: recordingPath, legacyTaskIDs: legacyTaskIDs)
+    }
+
+    private static func load(_ recording: String, title: String, store: TranscriptionStore?, captions: LiveCaptionStore, includeContent: Bool, recordingPath: String?, legacyTaskIDs: Set<String> = []) throws -> Self {
         let store = try store ?? TranscriptionStore()
-        guard UUID(uuidString: recording) != nil else { throw TranscriptionFailure("请指定录音或转写任务 ID。") }
-        let selected = FileManager.default.fileExists(atPath: try store.taskDirectory(recording).appendingPathComponent("task.json").path) ? try store.task(recording) : nil
+        guard let recordingID = UUID(uuidString: recording) else { throw TranscriptionFailure("请指定录音或转写任务 ID。") }
+        let selected: TranscriptionTask?
+        if recordingPath == nil, FileManager.default.fileExists(atPath: try store.taskDirectory(recording).appendingPathComponent("task.json").path) {
+            selected = try store.task(recording)
+        } else {
+            selected = nil
+        }
         let all = try store.tasks()
         let sessionID = selected?.sessionID ?? recording
         let tasks = all.filter { task in
+            if let recordingPath {
+                if let sessionID = task.sessionID { return UUID(uuidString: sessionID) == recordingID }
+                return task.inputPath == recordingPath || legacyTaskIDs.contains(task.id)
+            }
             if let selected { return task.id == selected.id || task.sessionID != nil && task.sessionID == selected.sessionID || task.inputPath == selected.inputPath && task.inputSHA256 == selected.inputSHA256 }
             return task.sessionID == sessionID
         }
@@ -68,10 +122,26 @@ public struct TranscriptExportSnapshot: Sendable {
                 versions += live.translationVersions.map { TranscriptExportVersion(live: live, versionID: $0.id) }
             }
         } catch { versions.append(TranscriptExportVersion(live: LiveCaptionArchive(sessionID: sessionID), unreadable: true)) }
-        if includeContent { versions += try MeetingMinutesStore().readSnapshot(sessionID: sessionID).map { TranscriptExportVersion(minutes: $0) } }
-        guard !versions.isEmpty else { throw TranscriptionFailure("这段录音还没有转写版本。") }
-        let terms = includeContent ? try ConfirmedTermStore().effective(recordingID: sessionID).terms : []
-        return Self(title: title, versions: versions, duration: tasks.first?.duration ?? versions.compactMap(\.live).first?.coverage.map(\.end).max(), confirmedTerms: terms, sessionID: sessionID)
+        var warnings: [String] = []
+        var terms: [ConfirmedTerm] = []
+        if includeContent {
+            do {
+                versions += try MeetingMinutesStore().readSnapshot(sessionID: sessionID).map { TranscriptExportVersion(minutes: $0) }
+            } catch {
+                guard recordingPath != nil else { throw error }
+                warnings.append("会议纪要不可读取。")
+            }
+            do {
+                terms = try ConfirmedTermStore().effective(recordingID: sessionID).terms
+            } catch {
+                guard recordingPath != nil else { throw error }
+                warnings.append("已确认术语不可读取。")
+            }
+        }
+        guard recordingPath != nil || !versions.isEmpty else { throw TranscriptionFailure("这段录音还没有转写版本。") }
+        var snapshot = Self(title: title, versions: versions, duration: tasks.first?.duration ?? versions.compactMap(\.live).first?.coverage.map(\.end).max(), confirmedTerms: terms, sessionID: sessionID)
+        snapshot.loadWarnings = warnings
+        return snapshot
     }
 
     public func markdown(primary: String, includeVersions: Bool = false) throws -> String {
@@ -88,34 +158,138 @@ public struct TranscriptExportSnapshot: Sendable {
         for version in included { lines += Self.statistics(version) }
         lines += ["", "</details>", ""]
         if !confirmedTerms.isEmpty {
-            lines += ["<details>", "<summary>已确认术语</summary>", ""]
-            for term in confirmedTerms {
-                lines += ["- **" + Self.text(term.canonical) + "**"]
-                if !term.aliases.isEmpty { lines += ["  别名：" + term.aliases.map(Self.text).joined(separator: "、")] }
-                if !term.note.isEmpty { lines += ["  " + Self.text(term.note)] }
-                if term.preserveOriginal { lines += ["  翻译时保留原文。"] }
-                for language in term.translations.keys.sorted() { lines += ["  " + Self.text(language) + "：" + Self.text(term.translations[language]!)] }
-                for reference in term.references { lines += ["  来源：" + Self.text(reference.model) + " · " + Self.time(reference.start) + " · " + Self.text(reference.text)] }
-            }
-            lines += ["", "</details>", ""]
+            lines += ["<details>", "<summary>已确认术语</summary>", ""] + termLines() + ["", "</details>", ""]
         }
         return lines.joined(separator: "\n")
     }
 
-    private static func body(_ version: TranscriptExportVersion) -> [String] {
-        if let minutes = version.minutes { return [minutes.markdown()] }
+    package func minutesWarnings(primary: String, includeOtherMinutes: Bool) -> [String] {
+        let minutes = versions.filter { $0.kind == .minutes }
+        var warnings: [String] = []
+        if let index = minutes.firstIndex(where: { $0.id == primary }), index + 1 < minutes.count {
+            warnings.append("主稿为历史版本 \(index + 1)，最新为版本 \(minutes.count)。")
+        }
+        if includeOtherMinutes {
+            let others = minutes.filter { $0.id != primary }
+            if !others.isEmpty {
+                let pending = others.reduce(0) { $0 + $1.unreviewedCount }
+                let review = pending > 0 ? "其中有 \(pending) 条引文待核对。" : ""
+                warnings.append("附录含 \(others.count) 份其他纪要，结论可能不同。" + review)
+            }
+        }
+        return warnings
+    }
+
+    public func markdown(primary: String, options: MeetingMarkdownOptions) throws -> String {
+        guard let selected = versions.first(where: { $0.id == primary }), selected.hasReadableBody else {
+            throw TranscriptionFailure("所选版本的正文缺失或不可读取。")
+        }
+        let otherMinutes = options.includeOtherMinutes ? versions.filter { $0.kind == .minutes && $0.id != primary } : []
+        var lines = ["# " + Self.text(title), "", Self.text(selected.title), ""]
+        for warning in minutesWarnings(primary: primary, includeOtherMinutes: options.includeOtherMinutes) {
+            lines += ["> " + warning, ""]
+        }
+        if selected.unreviewedCount > 0 {
+            lines += [selected.minutes?.language.hasPrefix("zh") == true
+                      ? "> 有 \(selected.unreviewedCount) 条引文待核对。以下正文可能与会议原话不同。"
+                      : "> The text may differ from the original recording. Review the flagged citations before sharing.", ""]
+        }
+        lines += Self.body(selected, options: options, includeCoverage: options.includeStatistics)
+        if !otherMinutes.isEmpty {
+            lines += ["", "## 其他纪要版本", ""]
+            let minutes = versions.filter { $0.kind == .minutes }
+            for (index, version) in minutes.enumerated() where version.id != primary {
+                let status = index + 1 == minutes.count ? "最新" : "历史"
+                let review = version.unreviewedCount > 0 ? " · 待核对" : ""
+                lines += ["<details>", "<summary>版本 \(index + 1) · \(status)\(review) · \(Self.text(version.title))</summary>", ""]
+                lines += Self.body(version, options: options) + ["", "</details>", ""]
+            }
+        }
+        if options.includeConfirmedTerms && !confirmedTerms.isEmpty {
+            lines += ["", "## 已确认术语", ""] + termLines() + [""]
+        }
+        if options.includeStatistics {
+            lines += ["", "## 运行统计", ""]
+            for version in [selected] + otherMinutes { lines += Self.statistics(version) }
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
+    }
+
+    private func termLines() -> [String] {
+        var lines: [String] = []
+        for term in confirmedTerms {
+            lines += ["- **" + Self.text(term.canonical) + "**"]
+            if !term.aliases.isEmpty { lines += ["  别名：" + term.aliases.map(Self.text).joined(separator: "、")] }
+            if !term.note.isEmpty { lines += ["  " + Self.text(term.note)] }
+            if term.preserveOriginal { lines += ["  翻译时保留原文。"] }
+            for language in term.translations.keys.sorted() { lines += ["  " + Self.text(language) + "：" + Self.text(term.translations[language]!)] }
+            for reference in term.references { lines += ["  来源：" + Self.text(reference.model) + " · " + Self.time(reference.start) + " · " + Self.text(reference.text)] }
+        }
+        return lines
+    }
+
+    private static func minutesBody(_ minutes: MeetingMinutesVersion, options: MeetingMarkdownOptions) -> String {
+        let anchor = "minutes-\(minutes.id)-ref-"
+        var result = minutes.body
+        if options.includeCitations {
+            result = result.replacingOccurrences(of: "(#minutes-ref-", with: "(#\(anchor)")
+        } else {
+            result = result.replacingOccurrences(of: #"\[[^\]\n]+\]\(#minutes-ref-[1-9][0-9]*\)"#, with: "", options: .regularExpression)
+        }
+
+        let candidateTerms = options.includeCandidateTerms ? minutes.candidateTerms : []
+        let candidateCitationIDs = Set(candidateTerms.flatMap { $0.references.map(\.id) })
+        let chinese = minutes.language.hasPrefix("zh")
+        if options.includeCitations {
+            let inlineIndices = Set(MeetingMinutesVersion.citationIndices(in: minutes.body))
+            let citations = minutes.citations.enumerated().filter { index, citation in
+                inlineIndices.contains(index) || candidateCitationIDs.contains(citation.id)
+            }
+            if !citations.isEmpty {
+                result += chinese ? "\n\n## 引用依据\n" : "\n\n## References\n"
+                let needsReview = Set(minutes.reviewCitationIndices ?? [])
+                for (index, citation) in citations {
+                    result += "\n<a id=\"\(anchor)\(index + 1)\"></a>\n\n"
+                    result += "[\(index + 1)] \(text(citation.model)) · \(citation.source.name) · \(time(citation.start))–\(time(citation.end))\n\n"
+                    if needsReview.contains(index) {
+                        result += chinese ? "待核对。\n\n" : "Needs review.\n\n"
+                    }
+                    result += citation.text.components(separatedBy: .newlines).map { "> " + text($0) }.joined(separator: "\n") + "\n"
+                }
+            }
+        }
+        if !candidateTerms.isEmpty {
+            result += chinese ? "\n\n## 待确认术语\n\n" : "\n\n## Suggested terms\n\n"
+            let citationIndexes = Dictionary(minutes.citations.enumerated().map { ($0.element.id, $0.offset + 1) }, uniquingKeysWith: { first, _ in first })
+            for term in candidateTerms {
+                let details = ([term.canonical] + term.aliases + [term.note]).filter { !$0.isEmpty }.map(text).joined(separator: " · ")
+                let references = options.includeCitations ? term.references.compactMap { reference in
+                    citationIndexes[reference.id].map { "[\($0)](#\(anchor)\($0))" }
+                } : []
+                result += "- " + ([details] + references).joined(separator: " ") + "\n"
+            }
+        }
+        return result
+    }
+
+    private static func body(_ version: TranscriptExportVersion, options: MeetingMarkdownOptions? = nil, includeCoverage: Bool = true) -> [String] {
+        if let minutes = version.minutes {
+            return [options.map { minutesBody(minutes, options: $0) } ?? minutes.markdown()]
+        }
         if version.unreadableLive { return ["状态：实时归档不可读取，原文件已保留。", ""] }
         var lines: [String] = []
         if let run = version.run {
             let unavailable = version.result?.unavailableSources ?? []
             let availability = version.result == nil && run.state == .succeeded ? "正文缺失或不可读取" : unavailable.isEmpty ? state(run.state) : "部分正文"
-            lines += ["状态：\(availability)", ""]
-            for source in run.sources {
-                let missingNote = unavailable.contains(source.source) ? "，正文缺失或不可读取" : ""
-                let detail = source.state == .partial ? source.error.map { "（\(text($0))）" } ?? "" : ""
-                lines += ["- \(source.source.name)：\(state(source.state))\(missingNote)\(detail)"]
+            if options == nil || run.state != .succeeded || !unavailable.isEmpty {
+                lines += ["状态：\(availability)", ""]
+                for source in run.sources where options == nil || source.state != .succeeded || unavailable.contains(source.source) {
+                    let missingNote = unavailable.contains(source.source) ? "，正文缺失或不可读取" : ""
+                    let detail = options == nil && source.state == .partial ? source.error.map { "（\(text($0))）" } ?? "" : ""
+                    lines += ["- \(source.source.name)：\(state(source.state))\(missingNote)\(detail)"]
+                }
+                lines.append("")
             }
-            lines.append("")
             for segment in version.result?.segments ?? [] {
                 let precision = segment.precision == "chunk" ? " · 音频块时间" : ""
                 lines += ["**[\(time(segment.start, milliseconds: segment.precision != "chunk"))–\(time(segment.end, milliseconds: segment.precision != "chunk"))] \(segment.source.name)\(precision)**", "", text(segment.text), ""]
@@ -125,7 +299,9 @@ public struct TranscriptExportSnapshot: Sendable {
             } else { lines += ["暂无可读取正文，执行记录已保留。", ""] }
         }
         if let live = version.live {
-            lines += ["状态：\(live.complete ? "完成" : "部分字幕，含未覆盖或未定稿区间")", ""]
+            if options == nil || !live.complete {
+                lines += ["状态：\(live.complete ? "完成" : "部分字幕，含未覆盖或未定稿区间")", ""]
+            }
             for segment in live.segments {
                 lines += ["**[\(time(segment.start))–\(time(segment.end))] \(segment.source.name)\(segment.final ? "" : " · 未定稿")**", ""]
                 if !segment.text.isEmpty { lines += ["原文：" + text(segment.text), ""] }
@@ -146,6 +322,7 @@ public struct TranscriptExportSnapshot: Sendable {
                 }
             }
             if live.segments.isEmpty { lines += ["未取得字幕正文。", ""] }
+            guard includeCoverage else { return lines }
             lines += ["### 实时功能覆盖", ""]
             if live.coverage.isEmpty { lines += ["历史未记录开关与连接区间，不能推断为全程开启。", ""] }
             else {
