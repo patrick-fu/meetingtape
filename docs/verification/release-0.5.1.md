@@ -19,3 +19,9 @@
 | --- | ---: | --- |
 | MeetingTape-0.5.1-arm64.dmg | 10241732 | `0864d18f33a23b67b182845cc7e2d89da27b7f6736e95485ef5cd5f69c3592f5` |
 | MeetingTape-0.5.1-cli-arm64.tar.gz | 1634401 | `b0323404741d47268134a2a5310a59f534ede20b6376664446844bea5267e7e6` |
+
+## Public downloads and Sparkle feed
+
+The [v0.5.1 release](https://github.com/patrick-fu/meetingtape/releases/tag/v0.5.1) points to `e75ed5b3e80d45adbed041762f7f38f330fcdbe3`. Anonymous downloads of the two packages and checksum file matched the local artifacts byte for byte. The downloaded image and mounted app passed Gatekeeper assessment. The downloaded CLI passed all 17 offline checks.
+
+The signed appcast references the verified 10,241,732-byte image for build 17. Feed and enclosure signatures passed verification.

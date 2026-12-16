@@ -6,6 +6,26 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>MeetingTape</title>
         <item>
+            <title>0.5.1</title>
+            <pubDate>Wed, 16 Dec 2026 16:10:32 +0800</pubDate>
+            <link>https://patrick-fu.github.io/meetingtape/</link>
+            <sparkle:version>17</sparkle:version>
+            <sparkle:shortVersionString>0.5.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## v0.5.1 — 2026-12-16
+
+- MeetingTape now checks for updates every eight hours by default and waits for you to select Install Update before downloading. If you turned off automatic checks, they stay off.\
+  MeetingTape 默认每 8 小时检查一次更新，只有在你选择「安装更新」后才下载安装包。如果之前关了自动检查，这个设置会保留。
+- Look for “有更新” in the menu bar to review a new version. If recording or another task interrupts a scheduled check, MeetingTape checks again when idle.\
+  菜单栏出现「有更新」时，点开即可查看新版本。录音或其他任务期间错过的自动检查，会在空闲后补查。
+- Use Remind Me Later or Skip This Version to control reminders. You can still find a skipped release by checking manually.\
+  可以选择「稍后提醒我」或「跳过这个版本」。手动检查更新时，仍可看到跳过的版本。
+
+]]></description>
+            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.1/MeetingTape-0.5.1-arm64.dmg" length="10241732" type="application/octet-stream" sparkle:edSignature="+dl4JB00/d6A/r927rK3Ni/dVNswE3bcnVFc9jAcY5FhRw4f447/H3N7vdvd3hPN8vCLF2HWY4sCMz2qAlIvBw=="/>
+        </item>
+        <item>
             <title>0.5.0</title>
             <pubDate>Tue, 15 Dec 2026 01:11:38 +0800</pubDate>
             <link>https://patrick-fu.github.io/meetingtape/</link>
@@ -47,29 +67,9 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ]]></description>
             <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.6/MeetingTape-0.4.6-arm64.dmg" length="9217425" type="application/octet-stream" sparkle:edSignature="Gi96xFZGp7mfgpTR/jwjj2GJJKAPm/2Y8iRH6r67QLZLClVzT3Nj/oZ4LbFBO5I7tmJgT5qQnWJi1P28JL76BA=="/>
         </item>
-        <item>
-            <title>0.4.5</title>
-            <pubDate>Thu, 10 Dec 2026 16:42:03 +0800</pubDate>
-            <link>https://patrick-fu.github.io/meetingtape/</link>
-            <sparkle:version>14</sparkle:version>
-            <sparkle:shortVersionString>0.4.5</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[## v0.4.5 — 2026-12-10
-
-- Decouple interrupted recording recovery from starting new recordings: historical or background recovery now runs automatically at low QoS in the background with sidebar progress and retry/dismiss cards, while zero-frame empty recovery directories are cleaned safely without blocking.\
-  将异常中断录音的恢复流程与开始新录音彻底解耦：历史或遗留的未完成录音改为在后台低优先级自动恢复并在侧边栏展示进度、重试与忽略卡片，零帧空恢复目录则安全自动清理，不再阻塞发起新录音。
-- Surface non-blocking interruption alerts in both the recording panel and library when an active recording fails mid-session, reconciling recovery state across external CLI completions or session switches while immediately unlocking Start Recording.\
-  当前录音意外中断时，在录音面板与资料库同步给出醒目的非阻塞提醒，并在外部恢复完成或切换会话时自动收敛状态，同时立即解锁“开始录音”。
-- Harden recovery discovery, lock inspection, and empty-directory cleanup with anchored `O_NOFOLLOW` directory handles and non-blocking FIFO checks, unify the primary record action across the window, menu bar, and onboarding, and guard app updates and exit flush against in-flight background recovery.\
-  通过锚定目录与 `O_NOFOLLOW`、非阻塞锁检查加固恢复目录扫描与空目录清理的安全性，统一主窗口、菜单栏与引导页的主录音按钮状态，并在应用更新安装与退出落盘前等待后台恢复完成。
-
-]]></description>
-            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.5/MeetingTape-0.4.5-arm64.dmg" length="9032670" type="application/octet-stream" sparkle:edSignature="NSrV65SMPTYpMocJVGM54d3RAfXuD66dlMzior+7wV8yjzq01C9CUGJQuW7i1bh8iVAj40h9GIyaBhnB6n+uAg=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: Ik5aqA8T1qJU6X/SPsXdOkrMFtMdwSlroJLkLO+kOvZgJQKou0aoNKcFszGFvrqjlZeR8w77g5y71jLMmcDHDQ==
-length: 7584
+edSignature: hM123xnKbrwexunzQXtrhkJqegpahyA7FAQ+7kB2/N8x7X2c1odZg9VUV3BXASPr8kPF/jp0jJS37uIBlg4uBQ==
+length: 6924
 -->
