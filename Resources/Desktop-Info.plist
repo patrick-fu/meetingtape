@@ -12,7 +12,7 @@
     <key>SUFeedURL</key><string>https://patrick-fu.github.io/meetingtape/appcast.xml</string>
     <key>SUPublicEDKey</key><string>mgZ4CAsyHJvtxnqoa5SG4fhw7HwxYy7s2UMfBSX9OT4=</string>
     <key>SUEnableAutomaticChecks</key><true/>
-    <key>SUScheduledCheckInterval</key><integer>3600</integer>
+    <key>SUScheduledCheckInterval</key><integer>28800</integer>
     <key>SUAllowsAutomaticUpdates</key><false/>
     <key>SUAutomaticallyUpdate</key><false/>
     <key>SUEnableSystemProfiling</key><false/>
