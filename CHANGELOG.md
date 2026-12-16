@@ -1,5 +1,14 @@
 # Change Log
 
+## v0.5.1 — 2026-12-16
+
+- MeetingTape now checks for updates every eight hours by default and waits for you to select Install Update before downloading. If you turned off automatic checks, they stay off.\
+  MeetingTape 默认每 8 小时检查一次更新，只有在你选择「安装更新」后才下载安装包。如果之前关了自动检查，这个设置会保留。
+- Look for “有更新” in the menu bar to review a new version. If recording or another task interrupts a scheduled check, MeetingTape checks again when idle.\
+  菜单栏出现「有更新」时，点开即可查看新版本。录音或其他任务期间错过的自动检查，会在空闲后补查。
+- Use Remind Me Later or Skip This Version to control reminders. You can still find a skipped release by checking manually.\
+  可以选择「稍后提醒我」或「跳过这个版本」。手动检查更新时，仍可看到跳过的版本。
+
 ## v0.5.0 — 2026-12-15
 
 - Search recording titles, transcripts and meeting notes together. Filter by open action items, including plain lines and numbered lists under Action items. Restore removed recordings or reconnect missing audio without losing the meeting.\
