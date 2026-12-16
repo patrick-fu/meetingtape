@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @main
@@ -24,6 +25,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
     private var recordingPanel: RecordingPanel!
     private var statusItem: NSStatusItem!
     private var recordMenuItem: NSMenuItem!
+    private var updateReminder: AnyCancellable?
     private var panelMenuItem: NSMenuItem!
     private var terminationPending = false
     private var hasResignedActive = false
@@ -54,6 +56,14 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         panelMenuItem = statusMenu.addItem(withTitle: "显示录音悬浮窗", action: #selector(showRecordingPanel), keyEquivalent: "")
         panelMenuItem.target = self
         statusMenu.addItem(.separator())
+        let updateItem = statusMenu.addItem(withTitle: "检查更新…", action: #selector(AppUpdater.checkForUpdates(_:)), keyEquivalent: "")
+        updateItem.target = updater
+        updateReminder = updater.$pendingVersion.combineLatest(updater.$canCheck).sink { [weak self] version, canCheck in
+            guard let self else { return }
+            updateItem.title = version.map { "查看更新 \($0)…" } ?? "检查更新…"
+            updateItem.isEnabled = canCheck
+            self.updateStatusTitle(self.lastWindowState?.statusTitle ?? "", showUpdate: version != nil && canCheck)
+        }
         statusMenu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: "").target = self
         statusMenu.addItem(.separator())
         statusMenu.addItem(withTitle: "退出 MeetingTape", action: #selector(quit), keyEquivalent: "").target = self
@@ -111,6 +121,10 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         model.transcription.refreshCredentialStatus()
     }
 
+    private func updateStatusTitle(_ recordingTitle: String, showUpdate: Bool) {
+        statusItem.button?.title = recordingTitle.isEmpty && showUpdate ? " 有更新" : recordingTitle
+    }
+
     private func updateWindows() {
         let next = WindowSyncState.capture(from: model)
         statusItem.button?.toolTip = next.statusDescription
@@ -131,7 +145,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if previous == nil || previous?.statusTitle != next.statusTitle {
-            statusItem.button?.title = next.statusTitle
+            updateStatusTitle(next.statusTitle, showUpdate: updater.pendingVersion != nil && updater.canCheck)
         }
         if previous == nil || previous?.recordMenuTitle != next.recordMenuTitle {
             recordMenuItem.title = next.recordMenuTitle
@@ -231,7 +245,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "检查更新…", action: #selector(AppUpdater.checkForUpdates(_:)), keyEquivalent: "").target = updater
-        appMenu.addItem(withTitle: "自动更新", action: #selector(AppUpdater.toggleAutomaticUpdates(_:)), keyEquivalent: "").target = updater
+        appMenu.addItem(withTitle: "自动检查更新", action: #selector(AppUpdater.toggleAutomaticChecks(_:)), keyEquivalent: "").target = updater
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 MeetingTape", action: #selector(quit), keyEquivalent: "q").target = self
         let root = NSMenuItem(); root.submenu = appMenu; main.addItem(root)

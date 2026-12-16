@@ -3,17 +3,20 @@ import Combine
 import Sparkle
 
 @MainActor
-final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, NSMenuItemValidation {
+final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUserDriverDelegate, NSMenuItemValidation {
     private let model: AppModel
     private let startUpdaterController: Bool
-    private lazy var controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
+    private lazy var controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
     private var started = false
+    private var checkAvailability: AnyCancellable?
+    private var deferredBackgroundCheck = false
     private var installHandler: (() -> Void)?
     private var invokingInstall = false
     private var updateOnQuitReady = false
     private var pendingStateTask: Task<Void, Never>?
     private(set) var installationPending = false
-    @Published private(set) var automaticallyUpdates = true
+    @Published private(set) var automaticallyChecks = true
+    @Published private(set) var pendingVersion: String?
     @Published private(set) var canCheck = false
     @Published private(set) var available = false
 
@@ -29,8 +32,8 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, NSMenuIt
     func updateState() {
         defer {
             if startUpdaterController {
-                let enabled = started && controller.updater.automaticallyChecksForUpdates && controller.updater.automaticallyDownloadsUpdates
-                if automaticallyUpdates != enabled { automaticallyUpdates = enabled }
+                let enabled = started && controller.updater.automaticallyChecksForUpdates
+                if automaticallyChecks != enabled { automaticallyChecks = enabled }
                 let canCheck = started && !model.updateBusy && controller.updater.canCheckForUpdates
                 if self.canCheck != canCheck { self.canCheck = canCheck }
             }
@@ -39,46 +42,73 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, NSMenuIt
         guard !model.updateBusy else { return }
         if !started {
             started = true
-            if startUpdaterController { controller.startUpdater() }
+            if startUpdaterController {
+                controller.startUpdater()
+                checkAvailability = controller.updater.publisher(for: \.canCheckForUpdates, options: [.new])
+                    .sink { [weak self] _ in self?.scheduleUpdateState() }
+            }
         }
         if let installHandler, !invokingInstall {
             invokingInstall = true
             setInstalling(true)
             installHandler()
+        } else if deferredBackgroundCheck, startUpdaterController, !installationPending,
+                  controller.updater.automaticallyChecksForUpdates, !controller.updater.sessionInProgress {
+            deferredBackgroundCheck = false
+            controller.updater.checkForUpdatesInBackground()
         }
     }
 
-    @objc func checkForUpdates(_ sender: Any?) { controller.checkForUpdates(sender) }
-
-    @objc func toggleAutomaticUpdates(_ sender: Any?) {
-        let enabled = !controller.updater.automaticallyChecksForUpdates
-        setAutomaticUpdates(enabled)
+    @objc func checkForUpdates(_ sender: Any?) {
+        guard started, !model.updateBusy, controller.updater.canCheckForUpdates else { return }
+        controller.checkForUpdates(sender)
     }
 
-    func setAutomaticUpdates(_ enabled: Bool) {
+    @objc func toggleAutomaticChecks(_ sender: Any?) {
+        let enabled = !controller.updater.automaticallyChecksForUpdates
+        setAutomaticChecks(enabled)
+    }
+
+    func setAutomaticChecks(_ enabled: Bool) {
         guard started else { return }
-        controller.updater.automaticallyDownloadsUpdates = enabled
+        if !enabled { deferredBackgroundCheck = false }
         controller.updater.automaticallyChecksForUpdates = enabled
-        automaticallyUpdates = enabled
+        automaticallyChecks = enabled
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(toggleAutomaticUpdates(_:)) {
+        if menuItem.action == #selector(toggleAutomaticChecks(_:)) {
             menuItem.state = controller.updater.automaticallyChecksForUpdates ? .on : .off
             return started
         }
         return started && !model.updateBusy && controller.updater.canCheckForUpdates
     }
 
-    private func requireIdle() throws {
-        if model.updateBusy {
-            throw NSError(domain: "MeetingTape.Update", code: 1, userInfo: [NSLocalizedDescriptionKey: "录音或任务仍在进行，完成后即可更新。"])
-        }
+    var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
+        if !state.userInitiated { pendingVersion = update.displayVersionString }
     }
 
-    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws { try requireIdle() }
+    func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
+        pendingVersion = nil
+    }
 
-    func updater(_ updater: SPUUpdater, shouldProceedWithUpdate updateItem: SUAppcastItem, updateCheck: SPUUpdateCheck) throws { try requireIdle() }
+    func standardUserDriverWillFinishUpdateSession() {
+        pendingVersion = nil
+    }
+
+    private func requireIdle(_ check: SPUUpdateCheck) throws {
+        if model.updateBusy {
+            if check == .updatesInBackground && automaticallyChecks { deferredBackgroundCheck = true }
+            throw NSError(domain: "MeetingTape.Update", code: 1, userInfo: [NSLocalizedDescriptionKey: "录音或任务仍在进行，完成后即可更新。"])
+        }
+        deferredBackgroundCheck = false
+    }
+
+    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws { try requireIdle(updateCheck) }
+
+    func updater(_ updater: SPUUpdater, shouldProceedWithUpdate updateItem: SUAppcastItem, updateCheck: SPUUpdateCheck) throws { try requireIdle(updateCheck) }
 
     func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
         installationPending = true
