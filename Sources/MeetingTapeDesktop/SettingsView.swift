@@ -501,8 +501,10 @@ struct SettingsView: View {
                 }
             }.padding(.bottom, 6)
             SettingsGroup("软件更新") {
-                SettingsRow("自动更新") {
-                    settingToggle("自动更新", Binding(get: { updater.automaticallyUpdates }, set: { updater.setAutomaticUpdates($0) }))
+                SettingsRow("自动检查更新", detail: updater.automaticallyChecks
+                    ? "默认每小时检查一次。有新版时提醒，确认后才下载。"
+                    : "仅在手动检查时查找新版。") {
+                    settingToggle("自动检查更新", Binding(get: { updater.automaticallyChecks }, set: { updater.setAutomaticChecks($0) }))
                         .disabled(!updater.available)
                 }
                 Divider()
