@@ -405,6 +405,79 @@ func downsampledTailCompletesWithoutLosingFirstChunk(sampleRate: Int, tailFrames
     #expect(differing == expectedDiffering)
 }
 
+@Test func decoderRepetitionChunkIsIsolatedAsPartialAndRecoverableOnRetry() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-repetition-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let marker = root.appendingPathComponent("retry-pass")
+    let script = """
+    #!/bin/sh
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --audio) audio="$2"; shift 2 ;;
+        --output) output="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    case "$audio" in
+      *-0.wav)
+        if [ -f "\(marker.path)" ]; then
+          printf '{"text":"第一块重试恢复正文","segments":[{"start":0,"end":3,"text":"第一块重试恢复正文"}],"timestampPrecision":"segment"}\\n' > "$output"
+        else
+          printf '{"error":"MOSS 输出出现异常重复","errorCode":"decoder_repetition","raw":{"text":"loop"}}\\n' > "$output"
+          exit 1
+        fi
+        ;;
+      *)
+        printf '{"text":"第二块正常正文","segments":[{"start":0,"end":3,"text":"第二块正常正文"}],"timestampPrecision":"segment"}\\n' > "$output"
+        ;;
+    esac
+    """
+    let (store, task, runner) = try makeMockLocalTask(root: root, seconds: 60, scriptBody: script)
+    try TranscriptionManager.work(task.id, store: store, runner: runner)
+    let partial = try store.task(task.id)
+    let source = partial.runs[0].sources[0]
+    #expect(partial.state == "partial")
+    #expect(source.state == .partial)
+    #expect(source.completedChunks == 1)
+    #expect(source.attempts.last?.completedAudioSeconds == 30.0)
+    #expect(source.error?.contains("异常重复") == true)
+    #expect(source.error?.contains("00:00–00:30") == true)
+    #expect(try store.result(task.id, model: .moss).segments.map(\.text) == ["第二块正常正文"])
+
+    // Retry via TranscriptionManager.retry recovers the skipped chunk into a succeeded run.
+    try Data("ok".utf8).write(to: marker)
+    _ = try TranscriptionManager.retry(task.id, model: .moss, source: .merged, store: store, launchWorker: false)
+    try TranscriptionManager.work(task.id, store: store, runner: runner)
+    let recovered = try store.task(task.id)
+    #expect(recovered.state == "completed")
+    #expect(recovered.runs[0].sources[0].state == .succeeded)
+    #expect(recovered.runs[0].sources[0].completedChunks == 2)
+    #expect(recovered.runs[0].sources[0].error == nil)
+    #expect(try store.result(task.id, model: .moss).segments.map(\.text) == ["第一块重试恢复正文", "第二块正常正文"])
+}
+
+@Test func allChunksDecoderRepetitionMarksSourceFailed() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("meetingtape-all-rep-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let script = """
+    #!/bin/sh
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --output) output="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '{"error":"MOSS 输出出现异常重复","errorCode":"decoder_repetition","raw":{"text":"loop"}}\\n' > "$output"
+    exit 1
+    """
+    let (store, task, runner) = try makeMockLocalTask(root: root, seconds: 30, scriptBody: script)
+    try TranscriptionManager.work(task.id, store: store, runner: runner)
+    let completed = try store.task(task.id)
+    #expect(completed.state == "failed")
+    #expect(completed.runs[0].sources[0].state == .failed)
+    #expect(completed.runs[0].sources[0].error?.contains("异常重复") == true)
+}
+
 
 @Test func comparisonIndexMatchesLinearScanAtLargeFiniteTimestamps() {
     let huge = Double(1 << 52)
