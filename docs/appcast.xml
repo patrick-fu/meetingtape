@@ -6,6 +6,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>MeetingTape</title>
         <item>
+            <title>0.5.2</title>
+            <pubDate>Sun, 20 Dec 2026 01:53:09 +0800</pubDate>
+            <link>https://patrick-fu.github.io/meetingtape/</link>
+            <sparkle:version>18</sparkle:version>
+            <sparkle:shortVersionString>0.5.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## v0.5.2 — 2026-12-20
+
+- Filter MOSS hallucinations that appear across digital or AAC silence, and isolate sub-budget repetition loops as retryable audio chunks.\
+  过滤 MOSS 在数字静音或 AAC 静音中产生的幻觉，并将未耗尽 token 预算的重复循环隔离为可重试音频块。
+- Preserve normal repeated phrases and segmented decimal values while removing the first hallucinated segment at a silence boundary.\
+  保留正常的重复短句和分段小数，同时清除紧贴静音边界出现的第一条幻觉分段。
+
+]]></description>
+            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.2/MeetingTape-0.5.2-arm64.dmg" length="10234626" type="application/octet-stream" sparkle:edSignature="qb74s9wsww5WxI7fJSWLWZC7JJ49rvqRaBUDUBzCdSXzVXYMS2EwqJWPWkJQfyLt5EqlXF3u5Pyc811ilGUQDw=="/>
+        </item>
+        <item>
             <title>0.5.1</title>
             <pubDate>Wed, 16 Dec 2026 16:10:32 +0800</pubDate>
             <link>https://patrick-fu.github.io/meetingtape/</link>
@@ -47,29 +65,9 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ]]></description>
             <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.0/MeetingTape-0.5.0-arm64.dmg" length="10234111" type="application/octet-stream" sparkle:edSignature="6rBR6GV6dc10q1qlEMJPEaOdCJcONctgRv9WIVRAPLHjzenUieozY9qBoJCOQRfJ9bJUCNZ0EK9uQfaxJokgCw=="/>
         </item>
-        <item>
-            <title>0.4.6</title>
-            <pubDate>Mon, 14 Dec 2026 10:58:35 +0800</pubDate>
-            <link>https://patrick-fu.github.io/meetingtape/</link>
-            <sparkle:version>15</sparkle:version>
-            <sparkle:shortVersionString>0.4.6</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[## v0.4.6 — 2026-12-14
-
-- Improve desktop scrolling and search responsiveness by isolating library, detail, and transcription observation state, caching filtered sidebar rows and date formatting, off-loading transcript comparison and segment lookup to background tasks, and precomputing detail row rendering.\
-  优化桌面端滚动与搜索响应性能：拆分资料库、详情页与转写的可观察状态以收敛重绘范围，缓存侧边栏筛选排序结果与日期格式化，将转写对照索引与检索迁至后台线程，并预计算详情行渲染结果。
-- Harden playback synchronization and live transcription updates by coalescing progress ticks, guarding stale EOF callbacks and pause state, and preserving active scroll expansion state across external or CLI-driven transcript refreshes.\
-  加固音频播放与转写状态的同步可靠性：合并播放进度刷新、拦截过期结束回调并同步暂停位置，同时在外部或 CLI 刷新转写结果时正确同步当前视图并保留无关的阅读状态。
-- Isolate application storage paths cleanly across tests and subprocess transcription helpers so automated unit, UI, and end-to-end suites never touch real user library data.\
-  完整隔离测试与转写子进程的应用存储路径，确保单元、界面与端到端测试套件在独立临时目录运行，不再触碰真实用户资料库数据。
-
-]]></description>
-            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.4.6/MeetingTape-0.4.6-arm64.dmg" length="9217425" type="application/octet-stream" sparkle:edSignature="Gi96xFZGp7mfgpTR/jwjj2GJJKAPm/2Y8iRH6r67QLZLClVzT3Nj/oZ4LbFBO5I7tmJgT5qQnWJi1P28JL76BA=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: hM123xnKbrwexunzQXtrhkJqegpahyA7FAQ+7kB2/N8x7X2c1odZg9VUV3BXASPr8kPF/jp0jJS37uIBlg4uBQ==
-length: 6924
+edSignature: 3mbAHDZWjHDq3hd+XUZwm7siGnUKc1NqY6Gv/z8AN6EBLIiUEz8c85hDb/CMJFmNv/6OZ4+pxevugc0JjNVIAw==
+length: 6067
 -->
