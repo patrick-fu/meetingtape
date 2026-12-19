@@ -12,8 +12,10 @@ With an Apple Silicon Mac, macOS 14.2+, and Xcode command-line tools:
 
 ```sh
 ./scripts/build-apm.sh
-swift test
+./scripts/test-swift.sh
 ```
+
+The wrapper keeps Swift tests serial because several recording, recovery, playback, and live-caption tests share timing-sensitive system resources.
 
 - **Exercise.** Verify fixes with a reproducer and UI changes in light and dark mode. See [signed App and device checks](docs/local-verification.md).
 

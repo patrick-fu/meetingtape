@@ -4,8 +4,10 @@
 
 ```sh
 ./scripts/build-local.sh debug
-swift test
+./scripts/test-swift.sh
 ```
+
+Use the wrapper for the full Swift suite. It runs `swift test --no-parallel` because recording, recovery, playback, and live-caption tests share timing-sensitive system resources.
 
 脚本首次运行会下载并校验固定版本的 WebRTC APM 与 Abseil，随后静态链接。已签名制品位于 `.build/local/debug/meetingtape`。脚本核验签名、嵌入的权限说明、动态依赖和 macOS 14.2 最低版本。`release` 参数可生成本地 release 制品。
 
