@@ -27,4 +27,4 @@
 
 The [v0.5.2 release](https://github.com/patrick-fu/meetingtape/releases/tag/v0.5.2) contains the DMG, CLI archive and checksum file. Anonymous downloads matched the local artifacts byte for byte and both checksums passed.
 
-The signed `docs/appcast.xml` references the verified 0.5.2 DMG and build 18. The public Pages feed still needs to be checked after the repository push and deployment completes.
+The signed `docs/appcast.xml` references the verified 0.5.2 DMG and build 18. The public Pages feed matches the signed local feed byte for byte after deployment.
