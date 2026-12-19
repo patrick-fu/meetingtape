@@ -1,5 +1,12 @@
 # Change Log
 
+## v0.5.2 — 2026-12-20
+
+- Filter MOSS hallucinations that appear across digital or AAC silence, and isolate sub-budget repetition loops as retryable audio chunks.\
+  过滤 MOSS 在数字静音或 AAC 静音中产生的幻觉，并将未耗尽 token 预算的重复循环隔离为可重试音频块。
+- Preserve normal repeated phrases and segmented decimal values while removing the first hallucinated segment at a silence boundary.\
+  保留正常的重复短句和分段小数，同时清除紧贴静音边界出现的第一条幻觉分段。
+
 ## v0.5.1 — 2026-12-16
 
 - MeetingTape now checks for updates every eight hours by default and waits for you to select Install Update before downloading. If you turned off automatic checks, they stay off.\
