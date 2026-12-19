@@ -234,7 +234,8 @@ public enum TranscriptionManager {
                         source.attempts[attempt].resourceScope = "runner-processes"
                     }
                     guard output.status == 0 else {
-                        if payload?["errorCode"] as? String == "decoder_exhausted" {
+                        let errorCode = payload?["errorCode"] as? String
+                        if errorCode == "decoder_exhausted" || errorCode == "decoder_repetition" {
                             skipped.insert(chunk)
                             let scanned = max(progress.completedChunks, chunk + 1)
                             let sortedSkipped = skipped.sorted()
@@ -313,7 +314,7 @@ public enum TranscriptionManager {
 
     static func skippedSummary(family: TranscriptModel, skipped: [Int], completed: Int, totalChunks: Int, duration: Double, finished: Bool) -> String {
         if finished && skipped.count >= totalChunks {
-            return "\(family.name) 全部 \(totalChunks) 个音频块均达到生成上限，未生成正文，请回听或改用其他模型。"
+            return "\(family.name) 全部 \(totalChunks) 个音频块均达到生成上限或出现异常重复，未生成正文，请回听或改用其他模型。"
         }
         var ranges: [(Int, Int)] = []
         for chunk in skipped.sorted() {
@@ -328,7 +329,7 @@ public enum TranscriptionManager {
         let listed = ranges.prefix(5).map { "\(format(Double($0.0) * 30))–\(format(min(duration, Double($0.1 + 1) * 30), roundUp: true))" }.joined(separator: "、")
         let suffix = ranges.count > 5 ? " 等" : ""
         let progressText = finished ? "其余 \(completed)/\(totalChunks) 块已完成" : "当前已完成 \(completed)/\(totalChunks) 块"
-        return "\(skipped.count) 个音频块达到生成上限已跳过（\(listed)\(suffix)），\(progressText)，请回听跳过区间或改用其他模型。"
+        return "\(skipped.count) 个音频块达到生成上限或出现异常重复已跳过（\(listed)\(suffix)），\(progressText)，请回听跳过区间或改用其他模型。"
     }
 
     private static func cloud(_ task: TranscriptionTask, run: TranscriptRun, source: inout TranscriptSourceExecution,

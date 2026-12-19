@@ -66,7 +66,7 @@ class LocalRunnerTests(unittest.TestCase):
 
 
 class MossRunnerTests(unittest.TestCase):
-    def transcribe(self, generate, parsed, duration=30.0, parse=None):
+    def transcribe(self, generate, parsed, duration=30.0, parse=None, samples=None):
         inference = ModuleType('moss_transcribe_diarize.inference_utils')
         inference.DEFAULT_PROMPT = 'transcribe'
         model = ModuleType('moss_transcribe_diarize.mlx.model')
@@ -78,7 +78,7 @@ class MossRunnerTests(unittest.TestCase):
             'moss_transcribe_diarize.mlx': ModuleType('moss_transcribe_diarize.mlx'),
             inference.__name__: inference, model.__name__: model, parser.__name__: parser,
         }):
-            return runner.transcribe('moss', Path('/fixture'), [], duration)
+            return runner.transcribe('moss', Path('/fixture'), [] if samples is None else samples, duration)
 
     def test_exhaustion_preserves_raw_without_publishing_text(self):
         def endless(_samples, **options):
@@ -228,6 +228,249 @@ class MossRunnerTests(unittest.TestCase):
         self.assertEqual(mixed['text'], '真正的话')
         self.assertEqual([seg['text'] for seg in mixed['segments']], ['真正的话'])
         self.assertEqual(mixed['timestampPrecision'], 'segment')
+
+    def test_moss_drops_digital_silence_hallucinations_and_keeps_voiced_speech(self):
+        # 30s at 16 kHz: voiced burst only at 7.4s..8.0s, AAC silence floor (<= 4 LSB) elsewhere.
+        samples = [0.0] * (30 * 16000)
+        for i in range(int(7.4 * 16000), int(8.0 * 16000)):
+            samples[i] = 0.25 if (i % 2 == 0) else -0.25
+        # Single 4-LSB AAC quantization floor sample inside silent tail must still count as silence.
+        samples[int(16.2 * 16000)] = 4.0 / 32768.0
+
+        parsed = [SimpleNamespace(start=7.47, end=7.97, speaker='S01', text='Hi.')]
+        raw_parts = ['[7.47][S01] Hi.[7.97]']
+        for sec in range(10, 30):
+            parsed.append(SimpleNamespace(start=float(sec), end=float(sec) + 0.5, speaker='S01', text="I'm here."))
+            raw_parts.append(f'[{sec:.2f}][S01] I\'m here.[{sec + 0.5:.2f}]')
+
+        result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=''.join(raw_parts), generation_tokens=417),
+            parsed,
+            samples=samples,
+        )
+        self.assertNotIn('error', result)
+        self.assertEqual(result['text'], 'Hi.')
+        self.assertEqual([seg['text'] for seg in result['segments']], ['Hi.'])
+        self.assertEqual(result['timestampPrecision'], 'segment')
+
+    def test_moss_keeps_single_voiced_utterance_when_silence_tail_echoes_it(self):
+        samples = [0.0] * (30 * 16000)
+        for i in range(int(5.0 * 16000), int(5.5 * 16000)):
+            samples[i] = 0.2
+        parsed = [SimpleNamespace(start=5.0, end=5.5, speaker='S01', text='Okay.')]
+        raw_parts = ['[5.00][S01] Okay.[5.50]']
+        for sec in range(10, 18):
+            parsed.append(SimpleNamespace(start=float(sec), end=float(sec) + 0.5, speaker='S01', text='Okay.'))
+            raw_parts.append(f'[{sec:.2f}][S01] Okay.[{sec + 0.5:.2f}]')
+
+        result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=''.join(raw_parts), generation_tokens=200),
+            parsed,
+            samples=samples,
+        )
+        self.assertNotIn('error', result)
+        self.assertEqual([seg['text'] for seg in result['segments']], ['Okay.'])
+
+    def test_moss_rejects_voiced_runaway_loop_spilling_into_silence(self):
+        samples = [0.0] * (30 * 16000)
+        for i in range(int(5.0 * 16000), int(7.0 * 16000)):
+            samples[i] = 0.15
+        parsed = [SimpleNamespace(start=5.0, end=5.5, speaker='S01', text='Hi.')]
+        raw_parts = ['[5.00][S01] Hi.[5.50]']
+        for idx in range(12):
+            start = 5.5 + idx * 0.5
+            parsed.append(SimpleNamespace(start=start, end=start + 0.5, speaker='S01', text="I'm here."))
+            raw_parts.append(f'[{start:.2f}][S01] I\'m here.[{start + 0.5:.2f}]')
+
+        result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=''.join(raw_parts), generation_tokens=300),
+            parsed,
+            samples=samples,
+        )
+        self.assertEqual(result.get('errorCode'), 'decoder_repetition')
+        self.assertNotIn('text', result)
+
+    def test_moss_rejects_sub_budget_repetition_loops_and_preserves_natural_speech(self):
+        # 1. Consecutive identical segments (>= 6) below max_tokens
+        parsed_loop = [
+            SimpleNamespace(start=float(i), end=float(i) + 0.5, speaker='S01', text="I'm sorry.")
+            for i in range(6)
+        ]
+        raw_loop = ''.join(f'[{i:.2f}][S01] I\'m sorry.[{i + 0.5:.2f}]' for i in range(6))
+        loop_result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=raw_loop, generation_tokens=150),
+            parsed_loop,
+        )
+        self.assertEqual(loop_result.get('errorCode'), 'decoder_repetition')
+
+        # 2. Alternating 2-segment cycle (>= 4 cycles)
+        parsed_cycle = []
+        raw_cycle = []
+        for i in range(8):
+            phrase = '嗯。' if i % 2 == 0 else '好。'
+            parsed_cycle.append(SimpleNamespace(start=float(i), end=float(i) + 0.5, speaker='S01', text=phrase))
+            raw_cycle.append(f'[{i:.2f}][S01] {phrase}[{i + 0.5:.2f}]')
+        cycle_result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=''.join(raw_cycle), generation_tokens=160),
+            parsed_cycle,
+        )
+        self.assertEqual(cycle_result.get('errorCode'), 'decoder_repetition')
+
+        # 3. Unclosed chunk text with repeated lines (e.g., "It was a small fish." x 10)
+        unclosed_loop = '\n'.join(['It was a small fish.'] * 10)
+        chunk_result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=unclosed_loop, generation_tokens=120),
+            [],
+        )
+        self.assertEqual(chunk_result.get('errorCode'), 'decoder_repetition')
+
+        # 4. Natural human backchanneling (comma-separated "Okay, okay..." and <=4 consecutive "嗯。") stays intact
+        natural_segments = [
+            SimpleNamespace(start=0.0, end=3.0, speaker='S01', text='Just for our interviewers, speak openly.'),
+            SimpleNamespace(start=3.0, end=5.0, speaker='S02', text='Okay, okay, okay, okay.'),
+            SimpleNamespace(start=5.0, end=7.0, speaker='S02', text='Okay, okay, okay.'),
+            SimpleNamespace(start=7.0, end=9.0, speaker='S02', text='Okay, no matter.'),
+        ]
+        natural_raw = ''.join(f'[{s.start:.2f}][{s.speaker}] {s.text}[{s.end:.2f}]' for s in natural_segments)
+        natural_result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=natural_raw, generation_tokens=101),
+            natural_segments,
+        )
+        self.assertNotIn('error', natural_result)
+        self.assertEqual(len(natural_result['segments']), 4)
+
+    def test_qwen_sub_budget_repetition_loop_is_rejected(self):
+        stt = ModuleType('mlx_audio.stt')
+        repeated = '这个方案。' * 10
+        stt.load = lambda _: SimpleNamespace(
+            generate=lambda *_args, **_kwargs: SimpleNamespace(text=repeated, segments=[], generation_tokens=90)
+        )
+        with patch.dict(sys.modules, {'mlx_audio': ModuleType('mlx_audio'), 'mlx_audio.stt': stt}):
+            result = runner.transcribe('qwen', Path('/fixture'), [], 30.0)
+        self.assertEqual(result.get('errorCode'), 'decoder_repetition')
+        self.assertNotIn('text', result)
+
+    def test_all_silent_segments_publish_empty_and_unclosed_silent_tail_is_stripped(self):
+        samples = [0.0] * (30 * 16000)
+        # 1. All segments silent -> empty text, empty segments, no error
+        all_silent = [
+            SimpleNamespace(start=float(sec), end=float(sec) + 0.5, speaker='S01', text="I'm here.")
+            for sec in range(2, 12)
+        ]
+        all_silent_raw = ''.join(f'[{s.start:.2f}][S01] I\'m here.[{s.end:.2f}]' for s in all_silent)
+        empty = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=all_silent_raw, generation_tokens=200),
+            all_silent,
+            samples=samples,
+        )
+        self.assertNotIn('error', empty)
+        self.assertEqual(empty['text'], '')
+        self.assertEqual(empty['segments'], [])
+
+        # 2. Voiced speech [0..4s] + silent "I'm here." x 8 + unclosed silent tail [29.50][S01] I'm here.
+        for i in range(0, 4 * 16000):
+            samples[i] = 0.2
+        voiced_plus_tail = [SimpleNamespace(start=0.5, end=3.5, speaker='S01', text='Hello team.')]
+        parts = ['[0.50][S01] Hello team.[3.50]']
+        for sec in range(10, 18):
+            voiced_plus_tail.append(SimpleNamespace(start=float(sec), end=float(sec) + 0.5, speaker='S01', text="I'm here."))
+            parts.append(f'[{sec:.2f}][S01] I\'m here.[{sec + 0.5:.2f}]')
+        parts.append('[29.50][S01] I\'m here.')
+        result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=''.join(parts), generation_tokens=220),
+            voiced_plus_tail,
+            samples=samples,
+        )
+        self.assertNotIn('error', result)
+        self.assertEqual([seg['text'] for seg in result['segments']], ['Hello team.'])
+        self.assertEqual(result['timestampPrecision'], 'segment')
+
+    def test_spaced_backchannels_decimals_and_adjacent_silence_boundaries(self):
+        # 1. Six spaced backchannels across 30s in a single-speaker track must NOT be rejected.
+        spaced = [
+            SimpleNamespace(start=float(i * 4 + 1), end=float(i * 4 + 1.4), speaker='S01', text='嗯。')
+            for i in range(6)
+        ] + [SimpleNamespace(start=26.0, end=29.0, speaker='S01', text='那你后来怎么解决的？')]
+        spaced_raw = ''.join(f'[{s.start:.2f}][S01] {s.text}[{s.end:.2f}]' for s in spaced)
+        ok_spaced = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=spaced_raw, generation_tokens=80),
+            spaced,
+        )
+        self.assertNotIn('error', ok_spaced)
+        self.assertEqual(len(ok_spaced['segments']), 7)
+
+        # 2. Repeated decimal numbers must NOT be mis-split by sentence regex.
+        decimals = ', '.join(['0.5'] * 14) + '.'
+        ok_dec = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=decimals, generation_tokens=60),
+            [],
+        )
+        self.assertNotIn('error', ok_dec)
+
+        # 3. Silent hallucination starting 0.05s after voiced speech must NOT inherit voiced energy via padding,
+        #    and two isolated transient clicks inside a silent loop must NOT kill the preceding real speech.
+        samples = [0.0] * (30 * 16000)
+        for i in range(int(1.0 * 16000), int(8.0 * 16000)):
+            samples[i] = 0.25
+        # Two isolated 1ms clicks (>32 LSB peak, <3 LSB RMS over 0.5s) at 14.2s and 22.2s
+        for click_sec in (14.2, 22.2):
+            for i in range(int(click_sec * 16000), int(click_sec * 16000) + 16):
+                samples[i] = 120.0 / 32768.0
+        parsed = [SimpleNamespace(start=1.0, end=8.0, speaker='S01', text="That's the plan.")]
+        raw_parts = ['[1.00][S01] That\'s the plan.[8.00]']
+        starts = [8.05] + [float(sec) for sec in range(10, 26)]
+        for st in starts:
+            parsed.append(SimpleNamespace(start=st, end=st + 0.5, speaker='S01', text="I'm here."))
+            raw_parts.append(f'[{st:.2f}][S01] I\'m here.[{st + 0.5:.2f}]')
+        kept = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=''.join(raw_parts), generation_tokens=360),
+            parsed,
+            samples=samples,
+        )
+        self.assertNotIn('error', kept)
+        self.assertEqual([seg['text'] for seg in kept['segments']], ["That's the plan."])
+
+    def test_comma_unpunctuated_period2_and_symbol_loops_are_rejected(self):
+        # Comma-separated non-filler phrase loop
+        comma_loop = '，'.join(['这个方案'] * 9)
+        self.assertTrue(runner.has_repetition_loop([], comma_loop))
+
+        # Unpunctuated repeated loop
+        unpunct = 'hello world ' * 12
+        self.assertTrue(runner.has_repetition_loop([], unpunct))
+
+        # Sentence-level 5-cycle period-2 loop (10 sentences < 12)
+        sent_cycle = 'Hi there. Bye now. ' * 5
+        self.assertTrue(runner.has_repetition_loop([], sent_cycle))
+
+        # Pure punctuation/symbol-only segment loop
+        sym_segs = [{'start': float(i), 'end': float(i) + 0.5, 'text': '...'} for i in range(10)]
+        self.assertTrue(runner.has_repetition_loop(sym_segs, '\n'.join(['...'] * 10)))
+
+    def test_is_silent_audio_span_edge_cases_and_numpy_parity(self):
+        samples = [0.0] * (2 * 16000)
+        # Non-finite and out-of-range inputs fail safe (not silent, no exception)
+        self.assertFalse(runner.is_silent_audio_span(samples, float('nan'), 1.0))
+        self.assertFalse(runner.is_silent_audio_span(samples, 1.0, float('inf')))
+        self.assertFalse(runner.is_silent_audio_span(samples, 5.0, 6.0))
+        self.assertFalse(runner.is_silent_audio_span(samples, 1.0, 0.5))
+        nan_samples = [0.0] * 1600 + [float('nan')] + [0.0] * 1600
+        self.assertFalse(runner.is_silent_audio_span(nan_samples, 0.0, 0.2))
+
+        # Exact silence vs quiet-speech boundary
+        quiet_speech = [100.0 / 32768.0] * (16000)
+        self.assertFalse(runner.is_silent_audio_span(quiet_speech, 0.0, 1.0))
+        aac_floor = [0.0] * 16000
+        aac_floor[500] = 20.0 / 32768.0
+        self.assertTrue(runner.is_silent_audio_span(aac_floor, 0.0, 1.0))
+
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            return
+        self.assertTrue(runner.is_silent_audio_span(np.array(aac_floor, dtype=np.float32), 0.0, 1.0))
+        self.assertFalse(runner.is_silent_audio_span(np.array(quiet_speech, dtype=np.float32), 0.0, 1.0))
+        self.assertFalse(runner.is_silent_audio_span(np.array(nan_samples, dtype=np.float32), 0.0, 0.2))
 
 
 if __name__ == '__main__':
