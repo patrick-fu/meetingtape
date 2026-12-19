@@ -291,12 +291,12 @@ class MossRunnerTests(unittest.TestCase):
         self.assertNotIn('text', result)
 
     def test_moss_rejects_sub_budget_repetition_loops_and_preserves_natural_speech(self):
-        # 1. Consecutive identical segments (>= 6) below max_tokens
+        # 1. Consecutive identical segments (>= 8) below max_tokens
         parsed_loop = [
             SimpleNamespace(start=float(i), end=float(i) + 0.5, speaker='S01', text="I'm sorry.")
-            for i in range(6)
+            for i in range(8)
         ]
-        raw_loop = ''.join(f'[{i:.2f}][S01] I\'m sorry.[{i + 0.5:.2f}]' for i in range(6))
+        raw_loop = ''.join(f'[{i:.2f}][S01] I\'m sorry.[{i + 0.5:.2f}]' for i in range(8))
         loop_result = self.transcribe(
             lambda *_args, **_kwargs: SimpleNamespace(text=raw_loop, generation_tokens=150),
             parsed_loop,
@@ -306,7 +306,7 @@ class MossRunnerTests(unittest.TestCase):
         # 2. Alternating 2-segment cycle (>= 4 cycles)
         parsed_cycle = []
         raw_cycle = []
-        for i in range(8):
+        for i in range(10):
             phrase = '嗯。' if i % 2 == 0 else '好。'
             parsed_cycle.append(SimpleNamespace(start=float(i), end=float(i) + 0.5, speaker='S01', text=phrase))
             raw_cycle.append(f'[{i:.2f}][S01] {phrase}[{i + 0.5:.2f}]')
@@ -338,6 +338,50 @@ class MossRunnerTests(unittest.TestCase):
         )
         self.assertNotIn('error', natural_result)
         self.assertEqual(len(natural_result['segments']), 4)
+
+    def test_repetition_guard_preserves_normal_repeated_segments_and_numbers(self):
+        repeated_phrase = [
+            SimpleNamespace(start=float(i * 2), end=float(i * 2) + 0.5, speaker='S01', text='I agree.')
+            for i in range(6)
+        ]
+        repeated_raw = ''.join(f'[{s.start:.2f}][S01] {s.text}[{s.end:.2f}]' for s in repeated_phrase)
+        phrase_result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=repeated_raw, generation_tokens=120),
+            repeated_phrase,
+        )
+        self.assertNotIn('error', phrase_result)
+        self.assertEqual(len(phrase_result['segments']), 6)
+
+        repeated_numbers = [
+            SimpleNamespace(start=float(i * 2), end=float(i * 2) + 0.5, speaker='S01', text='0.5')
+            for i in range(6)
+        ]
+        numbers_raw = ''.join(f'[{s.start:.2f}][S01] {s.text}[{s.end:.2f}]' for s in repeated_numbers)
+        numbers_result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=numbers_raw, generation_tokens=120),
+            repeated_numbers,
+        )
+        self.assertNotIn('error', numbers_result)
+        self.assertEqual(len(numbers_result['segments']), 6)
+
+    def test_moss_drops_boundary_segment_at_start_of_silent_repetition_run(self):
+        samples = [0.0] * (30 * 16000)
+        for i in range(int(7.4 * 16000), int(8.0 * 16000)):
+            samples[i] = 0.25 if i % 2 == 0 else -0.25
+        parsed = [SimpleNamespace(start=7.44, end=7.94, speaker='S01', text='Hi.')]
+        raw_parts = ['[7.44][S01] Hi.[7.94]']
+        for i in range(8):
+            start = 7.94 if i == 0 else 10.0 + (i - 1)
+            end = 10.0 if i == 0 else start + 1.0
+            parsed.append(SimpleNamespace(start=start, end=end, speaker='S01', text='This is a test.'))
+            raw_parts.append(f'[{start:.2f}][S01] This is a test.[{end:.2f}]')
+        result = self.transcribe(
+            lambda *_args, **_kwargs: SimpleNamespace(text=''.join(raw_parts), generation_tokens=300),
+            parsed,
+            samples=samples,
+        )
+        self.assertNotIn('error', result)
+        self.assertEqual([seg['text'] for seg in result['segments']], ['Hi.'])
 
     def test_qwen_sub_budget_repetition_loop_is_rejected(self):
         stt = ModuleType('mlx_audio.stt')

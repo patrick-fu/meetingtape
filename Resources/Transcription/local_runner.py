@@ -136,6 +136,7 @@ _MOSS_TRAILING_UNCLOSED_RE = re.compile(
 _SENTENCE_SPLIT_RE = re.compile(r"(?<!\d)\.(?=\s|$)|[。！？!?\n]+")
 _CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)\.(?=\s|$)|[。！？!?，,、;；\n]+")
 _UNPUNCTUATED_REPEAT_RE = re.compile(r"(.{4,80}?)\1{9,}")
+_NUMBER_ONLY_RE = re.compile(r"^[+\-]?(?:\d+(?:[.,]\d+)?|\.\d+)$")
 
 # Digital silence / AAC silence-floor thresholds for individual MOSS segments.
 # Quiet real speech sits >= -50 dBFS (>100 LSB peak & RMS); AAC digital silence
@@ -164,6 +165,10 @@ def _normalize_repetition_unit(value: str) -> str:
 
 def _is_short_filler(unit: str) -> bool:
     return unit in _SHORT_FILLER_UNITS or len(unit) <= 1
+
+
+def _is_number_only(value: str) -> bool:
+    return bool(_NUMBER_ONLY_RE.fullmatch((value or "").strip()))
 
 
 def _audio_span_levels(
@@ -307,8 +312,11 @@ def _has_sequence_repetition(
 
 def has_repetition_loop(segments: list[dict], text: str) -> bool:
     if segments:
-        segment_units = [_normalize_repetition_unit(item.get("text", "")) for item in segments]
-        if _has_sequence_repetition(segment_units, min_single=6, min_cycle_repeats=4, segments=segments):
+        segment_units = [
+            "" if _is_number_only(item.get("text", "")) else _normalize_repetition_unit(item.get("text", ""))
+            for item in segments
+        ]
+        if _has_sequence_repetition(segment_units, min_single=8, min_cycle_repeats=5, segments=segments):
             return True
         # Catch pure-punctuation / symbol-only segment loops (e.g. "..." or "♪" x 10+).
         raw_seg_units = [(item.get("text") or "").strip() for item in segments]
@@ -407,7 +415,7 @@ def filter_moss_silent_hallucinations(segments: list[dict], samples) -> tuple[li
 
     drop_indices: set[int] = {pos for pos, is_silent in enumerate(silent_flags) if is_silent}
     had_voiced_runaway = False
-    for run_positions in _find_repetition_runs(indexed_units, min_single=6, min_cycle_repeats=4, segments=segments):
+    for run_positions in _find_repetition_runs(indexed_units, min_single=8, min_cycle_repeats=5, segments=segments):
         has_any_silent = any(silent_flags[pos] for pos in run_positions)
         if not has_any_silent:
             continue
@@ -420,7 +428,13 @@ def filter_moss_silent_hallucinations(segments: list[dict], samples) -> tuple[li
         first_pos = run_positions[0]
         for pos in run_positions:
             if not silent_flags[pos]:
-                if not sustained_flags[pos] or pos > first_pos:
+                boundary_continuation = (
+                    pos == first_pos
+                    and pos > 0
+                    and segments[pos]["start"] - segments[pos - 1]["end"] <= 0.05
+                    and segments[pos - 1].get("text") != segments[pos].get("text")
+                )
+                if not sustained_flags[pos] or pos > first_pos or boundary_continuation:
                     drop_indices.add(pos)
 
     kept = [item for pos, item in enumerate(segments) if pos not in drop_indices]
