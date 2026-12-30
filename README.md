@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.2/MeetingTape-0.5.2-arm64.dmg"><strong>Download for Apple Silicon</strong></a>
-  &nbsp;·&nbsp; v0.5.2
+  <a href="https://github.com/patrick-fu/meetingtape/releases/download/v0.6.0/MeetingTape-0.6.0-arm64.dmg"><strong>Download for Apple Silicon</strong></a>
+  &nbsp;·&nbsp; v0.6.0
 </p>
 
 <p align="center">
@@ -40,7 +40,7 @@ Search, rename, favorite, and play every recording from one quiet place. The con
 
 ## Turn the recording into a document you can share
 
-![MeetingTape’s transcript and model comparison for a demo recording](docs/images/transcript.jpg)
+![MeetingTape’s transcript with timestamps and audio sources](docs/images/transcript.jpg)
 
 Read the transcript beside the audio and click any timestamp to hear that moment again. Transcribe the microphone and system audio separately, choose a primary transcript, and compare versions made with different models. Export the versions you want as one Markdown document.
 
@@ -55,7 +55,7 @@ Use SenseVoice for on-device live captions, Qwen or MOSS for saved recordings, o
 Requires an Apple Silicon Mac running macOS 14.2 or later.
 
 <p align="center">
-  <a href="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.2/MeetingTape-0.5.2-arm64.dmg"><strong>Get MeetingTape</strong></a>
+  <a href="https://github.com/patrick-fu/meetingtape/releases/download/v0.6.0/MeetingTape-0.6.0-arm64.dmg"><strong>Get MeetingTape</strong></a>
 </p>
 
 ---
@@ -63,7 +63,7 @@ Requires an Apple Silicon Mac running macOS 14.2 or later.
 <p align="center">
   <a href="docs/distribution.md">User guide</a> ·
   <a href="docs/transcription.md">Transcription setup</a> ·
-  <a href="https://github.com/patrick-fu/meetingtape/releases/tag/v0.5.2">Release notes</a> ·
+  <a href="https://github.com/patrick-fu/meetingtape/releases/tag/v0.6.0">Release notes</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="LICENSE">MIT License</a>
 </p>

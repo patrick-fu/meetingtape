@@ -6,6 +6,28 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>MeetingTape</title>
         <item>
+            <title>0.6.0</title>
+            <pubDate>Thu, 31 Dec 2026 00:17:30 +0800</pubDate>
+            <link>https://patrick-fu.github.io/meetingtape/</link>
+            <sparkle:version>19</sparkle:version>
+            <sparkle:shortVersionString>0.6.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## v0.6.0 — 2026-12-31
+
+- Long recordings finish saving sooner. MeetingTape encodes audio in the background after it has been written to disk. If encoding falls behind, the original audio is still available to finish the export.\
+  长会议结束后，录音能更快保存。音频先写入磁盘，再在后台编码。如果编码跟不上，保存时仍可用原始音频完成导出。
+- The recording panel shows elapsed time, live levels and the state of each audio source. It distinguishes audio interruptions from caption issues and tells you when the recording is being saved.\
+  录音浮窗显示时长、实时电平和两路音源状态，分别提示音源中断和字幕故障，停录时显示正在保存。
+- Resize the library sidebar, expand long meeting titles and switch between notes, transcripts and live captions. Click a quote to check the source or the play button to hear it. Hover over the waveform to preview a time.\
+  资料库侧栏可调宽，长标题可展开。纪要、转写和实时字幕可快速切换。点引号查看出处，点播放键回听原话，鼠标移到波形上即可预览时间。
+- Keep the last part of live captions when temporary audio files are removed at the end of a recording. Long transcripts with translations also update faster.\
+  修复停录清理临时音频时可能漏掉末尾字幕的问题，提速长篇双语字幕的更新。
+
+]]></description>
+            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.6.0/MeetingTape-0.6.0-arm64.dmg" length="10310637" type="application/octet-stream" sparkle:edSignature="nxVPrmkNMwSGP/DdsmDdVIyU1hFxTKGDVnvJcEk0tny+yIEDEKFM/lbB/thVfq3nZmxRn1jqDtJwySvFP99gCQ=="/>
+        </item>
+        <item>
             <title>0.5.2</title>
             <pubDate>Sun, 20 Dec 2026 01:53:09 +0800</pubDate>
             <link>https://patrick-fu.github.io/meetingtape/</link>
@@ -43,31 +65,9 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ]]></description>
             <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.1/MeetingTape-0.5.1-arm64.dmg" length="10241732" type="application/octet-stream" sparkle:edSignature="+dl4JB00/d6A/r927rK3Ni/dVNswE3bcnVFc9jAcY5FhRw4f447/H3N7vdvd3hPN8vCLF2HWY4sCMz2qAlIvBw=="/>
         </item>
-        <item>
-            <title>0.5.0</title>
-            <pubDate>Tue, 15 Dec 2026 01:11:38 +0800</pubDate>
-            <link>https://patrick-fu.github.io/meetingtape/</link>
-            <sparkle:version>16</sparkle:version>
-            <sparkle:shortVersionString>0.5.0</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[## v0.5.0 — 2026-12-15
-
-- Search recording titles, transcripts and meeting notes together. Filter by open action items, including plain lines and numbered lists under Action items. Restore removed recordings or reconnect missing audio without losing the meeting.\
-  在资料库中一起搜索标题、转写和纪要。按待办筛选时，也能找到「待办事项」下的普通段落和编号列表。移出的会议可以恢复，录音文件搬家后可以重新关联。
-- Keep drafts across meetings and restarts. Follow a citation to the original words, listen back, and save corrections as a new version. Markdown exports flag older drafts and identify other versions in the appendix.\
-  跨会议、重启后保留纪要草稿。从引文跳到原话回听，修订后另存新版本。导出 Markdown 时，旧稿会显示提醒，附录会标明各版来源和核对状态。
-- Choose local or cloud speech recognition during setup. Check what translation needs and see when automatic meeting notes still need a model. Settings now group recording, captions, transcription and export options by task.\
-  首次使用时可选择本地或云端语音识别，查看翻译所需的配置，并在自动纪要缺少模型时得到提醒。设置按录音、字幕、转写和导出等用途分区。
-- See which audio source was interrupted in the floating panel. Read bilingual captions with matching timestamps, review earlier lines, and return to the latest caption.\
-  悬浮窗会分开提示麦克风和系统音频中断。可按时间对照双语字幕，回看之前的内容，再回到最新一句。
-
-]]></description>
-            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.0/MeetingTape-0.5.0-arm64.dmg" length="10234111" type="application/octet-stream" sparkle:edSignature="6rBR6GV6dc10q1qlEMJPEaOdCJcONctgRv9WIVRAPLHjzenUieozY9qBoJCOQRfJ9bJUCNZ0EK9uQfaxJokgCw=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 3mbAHDZWjHDq3hd+XUZwm7siGnUKc1NqY6Gv/z8AN6EBLIiUEz8c85hDb/CMJFmNv/6OZ4+pxevugc0JjNVIAw==
-length: 6067
+edSignature: YJ3K+JHHK+WzI9bM0dhuzQFqURhkXKT+Q9NmL6yEy/8qYk918pVQqav4FLlWmaoZ+Br/tV4GsAxn6Z31EICoDg==
+length: 5853
 -->

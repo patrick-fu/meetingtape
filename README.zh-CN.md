@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.2/MeetingTape-0.5.2-arm64.dmg"><strong>下载 Apple Silicon 版</strong></a>
-  &nbsp;·&nbsp; v0.5.2
+  <a href="https://github.com/patrick-fu/meetingtape/releases/download/v0.6.0/MeetingTape-0.6.0-arm64.dmg"><strong>下载 Apple Silicon 版</strong></a>
+  &nbsp;·&nbsp; v0.6.0
 </p>
 
 <p align="center">
@@ -40,7 +40,7 @@ MeetingTape 录制系统声音和麦克风，通过字幕让你跟随对话，�
 
 ## 把一场对话变成可分享的文档
 
-![MeetingTape 演示录音的逐字稿与模型对照](docs/images/transcript.jpg)
+![MeetingTape 演示录音的逐字稿、音源和回听时间点](docs/images/transcript.jpg)
 
 逐字稿与音频并排显示，点击任意时间点即可回到对应片段。麦克风与系统声音可以分别转写，指定以哪一版为主，并比较不同模型生成的版本。最后按需选择版本，导出为一份 Markdown 文档。
 
@@ -55,7 +55,7 @@ MeetingTape 录制系统声音和麦克风，通过字幕让你跟随对话，�
 需要一台运行 macOS 14.2 或更高版本的 Apple Silicon Mac。
 
 <p align="center">
-  <a href="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.2/MeetingTape-0.5.2-arm64.dmg"><strong>获取 MeetingTape</strong></a>
+  <a href="https://github.com/patrick-fu/meetingtape/releases/download/v0.6.0/MeetingTape-0.6.0-arm64.dmg"><strong>获取 MeetingTape</strong></a>
 </p>
 
 ---
@@ -63,7 +63,7 @@ MeetingTape 录制系统声音和麦克风，通过字幕让你跟随对话，�
 <p align="center">
   <a href="docs/distribution.md">使用指南</a> ·
   <a href="docs/transcription.md">转写设置</a> ·
-  <a href="https://github.com/patrick-fu/meetingtape/releases/tag/v0.5.2">版本说明</a> ·
+  <a href="https://github.com/patrick-fu/meetingtape/releases/tag/v0.6.0">版本说明</a> ·
   <a href="CONTRIBUTING.md">贡献指南</a> ·
   <a href="LICENSE">MIT 许可证</a>
 </p>
