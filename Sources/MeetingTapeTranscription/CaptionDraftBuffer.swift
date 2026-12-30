@@ -17,14 +17,14 @@ struct CaptionDraftBuffer {
         for (index, value) in values.enumerated() {
             var raw = value
             raw.id = "\(connectionID):\(index)"; raw.source = source; raw.connectionID = connectionID
-            let old = self.originals.first { $0.id == raw.id }
+            let old = self.originals.indices.contains(index) ? self.originals[index] : nil
             let revised = old.map { $0.text != raw.text || $0.start != raw.start || $0.end != raw.end || $0.final != raw.final } ?? true
             raw.revision = (old?.revision ?? revisions[raw.id] ?? 0) + (revised ? 1 : 0)
             revisions[raw.id] = raw.revision
             var display = raw
             if !options.transcription { display.text = "" }
             if options.translation {
-                display.translation = revised ? CaptionTranslation(targetLanguage: options.targetLanguage, state: .pending, provider: options.provider.rawValue) : segments.first { $0.id == raw.id }?.translation
+                display.translation = revised ? CaptionTranslation(targetLanguage: options.targetLanguage, state: .pending, provider: options.provider.rawValue) : segments[index].translation
                 if revised { changed.append(raw) }
             }
             originals.append(raw); visible.append(display)
