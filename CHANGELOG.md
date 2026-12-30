@@ -1,5 +1,16 @@
 # Change Log
 
+## v0.6.0 — 2026-12-31
+
+- Long recordings finish saving sooner. MeetingTape encodes audio in the background after it has been written to disk. If encoding falls behind, the original audio is still available to finish the export.\
+  长会议结束后，录音能更快保存。音频先写入磁盘，再在后台编码。如果编码跟不上，保存时仍可用原始音频完成导出。
+- The recording panel shows elapsed time, live levels and the state of each audio source. It distinguishes audio interruptions from caption issues and tells you when the recording is being saved.\
+  录音浮窗显示时长、实时电平和两路音源状态，分别提示音源中断和字幕故障，停录时显示正在保存。
+- Resize the library sidebar, expand long meeting titles and switch between notes, transcripts and live captions. Click a quote to check the source or the play button to hear it. Hover over the waveform to preview a time.\
+  资料库侧栏可调宽，长标题可展开。纪要、转写和实时字幕可快速切换。点引号查看出处，点播放键回听原话，鼠标移到波形上即可预览时间。
+- Keep the last part of live captions when temporary audio files are removed at the end of a recording. Long transcripts with translations also update faster.\
+  修复停录清理临时音频时可能漏掉末尾字幕的问题，提速长篇双语字幕的更新。
+
 ## v0.5.2 — 2026-12-20
 
 - Filter MOSS hallucinations that appear across digital or AAC silence, and isolate sub-budget repetition loops as retryable audio chunks.\
