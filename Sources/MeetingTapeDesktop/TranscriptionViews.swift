@@ -285,7 +285,7 @@ struct TranscriptSection: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if comparison == nil {
                     ForEach(segments) { segment in
-                        SegmentLine(segment: segment, fontSize: 14 + textSize.increase, showSource: showSource,
+                        SegmentLine(segment: segment, fontSize: 15 + textSize.increase, showSource: showSource,
                                     highlighted: anchor == .transcript(segment.id), playbackDisabled: rowPlaybackDisabled, onPlay: onPlaySegment)
                     }
                 } else {
@@ -294,7 +294,7 @@ struct TranscriptSection: View {
                             comparison?.differingIDs.contains(segment.id) == true
                             ? Self.expandedRuns(for: segment, task: task, results: slot.results, indexes: comparison?.indexes ?? [:], reading: result.model)
                             : []
-                        TranscriptSegmentRow(segment: segment, fontSize: 14 + textSize.increase, showSource: showSource, highlighted: anchor == .transcript(segment.id),
+                        TranscriptSegmentRow(segment: segment, fontSize: 15 + textSize.increase, showSource: showSource, highlighted: anchor == .transcript(segment.id),
                                              playbackDisabled: rowPlaybackDisabled, expandedRuns: expandedRuns, onPlay: onPlaySegment)
                             .equatable()
                     }
@@ -366,10 +366,9 @@ private struct TranscriptSegmentRow: View, Equatable {
                     .padding(9)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
-                    .padding(.leading, 70).padding(.bottom, 10)
+                    .padding(.leading, 81).padding(.bottom, 10)
                 }
             }
-            Divider().opacity(0.5)
         }
     }
 }
@@ -392,7 +391,7 @@ private struct SegmentLine: NSViewRepresentable {
         row.play = { onPlay(segment.start) }
         row.source.stringValue = [showSource ? segment.source.name : nil, segment.precision == "chunk" ? "音频块" : nil,
                                   highlighted ? "引用原文" : nil].compactMap { $0 }.joined(separator: "   ")
-        row.source.textColor = highlighted ? .systemIndigo : .secondaryLabelColor
+        row.source.textColor = highlighted ? MeetingStyle.ink : .secondaryLabelColor
         row.bodyText.font = .systemFont(ofSize: fontSize)
         row.bodyText.stringValue = segment.text
         row.highlighted = highlighted
@@ -415,14 +414,14 @@ private struct SegmentLine: NSViewRepresentable {
         override init(frame: NSRect) {
             super.init(frame: frame)
             button.isBordered = false
-            button.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             button.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 9, weight: .medium))
             button.imagePosition = .imageLeading
-            button.contentTintColor = .systemIndigo
+            button.contentTintColor = MeetingStyle.ink
             button.target = self
             button.action = #selector(playLine)
-            source.font = .systemFont(ofSize: 11)
+            source.font = .systemFont(ofSize: 11, weight: .medium)
             bodyText.isSelectable = true
             bodyText.maximumNumberOfLines = 0
             addSubview(button)
@@ -431,8 +430,8 @@ private struct SegmentLine: NSViewRepresentable {
         }
         required init?(coder: NSCoder) { nil }
         @objc private func playLine() { play?() }
-        private var left: CGFloat { button.title.count > 6 ? 90 : 71 }
-        private var top: CGFloat { source.stringValue.isEmpty ? 12 : 31 }
+        private var left: CGFloat { button.title.count > 6 ? 93 : 81 }
+        private var top: CGFloat { source.stringValue.isEmpty ? 11 : 30 }
         func measuredHeight(_ width: CGFloat) -> CGFloat {
             let box = NSRect(x: 0, y: 0, width: max(1, width - left - 9), height: 100000)
             return ceil(bodyText.cell?.cellSize(forBounds: box).height ?? 20) + top + 13
@@ -445,10 +444,8 @@ private struct SegmentLine: NSViewRepresentable {
             bodyText.frame = NSRect(x: left, y: top, width: width, height: max(1, bounds.height - top - 8))
         }
         override func draw(_ dirtyRect: NSRect) {
-            NSColor.separatorColor.withAlphaComponent(0.13).setFill()
-            NSRect(x: 0, y: bounds.maxY - 0.5, width: bounds.width, height: 0.5).fill()
             if highlighted {
-                NSColor.systemIndigo.withAlphaComponent(0.12).setFill()
+                MeetingStyle.ink.withAlphaComponent(0.12).setFill()
                 NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
             }
         }

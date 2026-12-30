@@ -53,10 +53,11 @@ struct TranscriptReaderTimeButton: View {
     var body: some View {
         Button { onPlay(time) } label: {
             Label(recordingTime(time), systemImage: "play.fill")
-                .font(.caption.monospacedDigit().weight(.medium))
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                .frame(minWidth: 66, minHeight: 24, alignment: .leading)
                 .fixedSize()
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain).foregroundStyle(MeetingStyle.accent)
         .disabled(disabled)
         .accessibilityLabel("从 \(recordingTime(time)) 回听")
     }

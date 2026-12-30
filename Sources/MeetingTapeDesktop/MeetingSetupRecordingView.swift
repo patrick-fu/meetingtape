@@ -16,7 +16,7 @@ struct MeetingSetupRecordingView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
-            Text("检查音源并录音").font(.title2.weight(.semibold))
+            Label("录音前检查", systemImage: "record.circle").font(.system(size: 20, weight: .semibold))
             MeetingSetupPermissions()
             SettingsGroup("字幕与翻译") {
                 SettingsRow("语音识别", detail: captions.anyEnabled ? captions.recognitionProvider.name : "已关闭", symbol: "captions.bubble") {
@@ -44,10 +44,10 @@ struct MeetingSetupRecordingView: View {
                 Button(attempt && model.errorMessage != nil ? "重试录音" : "开始录音") {
                     attempt = true
                     model.start()
-                }.disabled(!model.canStart).keyboardShortcut(.defaultAction)
+                }.buttonStyle(.borderedProminent).tint(MeetingStyle.record).disabled(!model.canStart).keyboardShortcut(.defaultAction)
             }
         }
-        .padding(23).frame(width: 540)
+        .padding(24).frame(width: 540).tint(MeetingStyle.accent)
         .onAppear { senseVoice = MeetingSetup.senseVoice() }
         .onChange(of: model.active) { _, active in if attempt && active { dismiss() } }
         .sheet(item: $repair, onDismiss: { senseVoice = MeetingSetup.senseVoice() }) {

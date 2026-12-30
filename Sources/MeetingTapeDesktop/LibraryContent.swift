@@ -8,9 +8,6 @@ enum ReviewSection: String, CaseIterable, Identifiable {
     var label: String {
         switch self { case .minutes: "纪要"; case .transcript: "转写"; case .captions: "实时字幕" }
     }
-    var icon: String {
-        switch self { case .minutes: "doc.text"; case .transcript: "waveform"; case .captions: "captions.bubble" }
-    }
 }
 
 struct LibraryIndexRequest: Equatable {

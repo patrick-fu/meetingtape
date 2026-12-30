@@ -14,13 +14,11 @@ struct LibraryView: View {
     @State private var manageLibrary = false
     @State private var preflight = false
     @FocusState private var searchingField: Bool
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(spacing: 0) {
+        HSplitView {
             if !sidebarHidden {
-                sidebar.frame(minWidth: 225, idealWidth: 254, maxWidth: 276)
-                Divider()
+                sidebar.frame(minWidth: 233, idealWidth: 266, maxWidth: 292)
             }
             VStack(spacing: 0) {
                 if let alert = model.interruptedAlert {
@@ -45,7 +43,7 @@ struct LibraryView: View {
         .frame(minWidth: 794, minHeight: 528)
         .environment(model.transcription)
         .disabled(model.shuttingDown)
-        .tint(.indigo)
+        .tint(MeetingStyle.accent)
         .task(id: LibraryIndexRequest(model)) { await loadContent() }
         .task(id: "\(indexVersion)-\(model.query)") { await search() }
         .onReceive(NotificationCenter.default.publisher(for: .focusMeetingSearch)) { _ in
@@ -102,13 +100,14 @@ struct LibraryView: View {
             }
             Spacer()
             if model.records.allSatisfy({ $0.removedAt != nil }) {
-                ContentUnavailableView {
-                    Label("还没有会议", systemImage: "waveform")
-                } description: {
-                    Text("录音结束后，可以在这里回听、转写和整理纪要。")
-                } actions: {
-                    Button("开始第一次录音") { preflight = true }.disabled(!model.canStart).buttonStyle(.borderedProminent)
-                    Button("选择已有录音目录") { model.chooseDirectory() }.disabled(model.active || model.operation != nil)
+                VStack(spacing: 12) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 80, height: 80).accessibilityHidden(true)
+                    Text("还没有会议").font(.system(size: 22, weight: .semibold))
+                    Text("录音结束后，可以在这里回听、转写和整理纪要。").foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Button("开始第一次录音") { preflight = true }.disabled(!model.canStart).buttonStyle(.borderedProminent)
+                        Button("选择已有录音目录") { model.chooseDirectory() }.disabled(model.active || model.operation != nil)
+                    }.controlSize(.large).padding(.top, 8)
                 }
             } else if searching {
                 ProgressView("查找会议内容…")
@@ -186,13 +185,14 @@ struct LibraryView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("MeetingTape").font(.system(size: 16, weight: .bold))
+            HStack(spacing: 7) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 30, height: 30).accessibilityHidden(true)
+                Text("MeetingTape").font(.system(size: 16, weight: .bold, design: .rounded))
                 Spacer()
                 Button { sidebarHidden = true } label: { Image(systemName: "sidebar.left") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("收起侧栏")
+                    .buttonStyle(QuietButton()).accessibilityLabel("收起侧栏")
                     .disabled(model.showingOnboarding)
-            }.padding(.horizontal, 18).frame(height: 48)
+            }.padding(.horizontal, 13).frame(height: 56)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                 TextField("搜索会议、纪要和原文", text: $model.query)
@@ -212,7 +212,7 @@ struct LibraryView: View {
             }
             .foregroundStyle(.secondary).padding(.horizontal, 9).frame(height: 34)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(searchingField ? Color.indigo : Color.secondary.opacity(0.25)))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(searchingField ? MeetingStyle.accent : Color.primary.opacity(0.10)))
             .padding(.horizontal, 14)
             Picker("筛选会议", selection: $model.filter) {
                 Text("全部").tag("all")
@@ -245,7 +245,7 @@ struct LibraryView: View {
             }
             Divider()
             recordingControls
-        }.background(scheme == .dark ? Color.white.opacity(0.035) : Color(red: 0.947, green: 0.956, blue: 0.98))
+        }.background(MeetingStyle.sidebar)
     }
 
     private var meetingList: some View {
@@ -257,7 +257,7 @@ struct LibraryView: View {
                     ForEach(Array(records.enumerated()), id: \.element.id) { offset, item in
                         if offset == 0 || dayLabel(records[offset-1].date) != dayLabel(item.date) {
                             Text(dayLabel(item.date)).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                                .padding(.top, 9).padding(.bottom, 4).padding(.leading, 9)
+                                .padding(.top, 10).padding(.bottom, 4).padding(.leading, 13)
                         }
                         meetingRow(item).id(item.id)
                     }
@@ -292,30 +292,32 @@ struct LibraryView: View {
             searchingField = false
             model.select(item.id)
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "waveform").font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(active ? Color.indigo : Color.secondary).frame(width: 21)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 5) {
-                        Text(item.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                            .foregroundStyle(active ? Color.indigo : Color.primary)
-                        Spacer(minLength: 0)
-                        if item.starred { Image(systemName: "star.fill").foregroundStyle(.orange).font(.caption) }
-                    }
-                    if let hit = hits[item.id], !model.query.isEmpty {
-                        Text(hit.section.label + " · " + hit.excerpt).lineLimit(2).font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        HStack(spacing: 5) {
-                            Text(item.date, format: .dateTime.month().day().hour().minute())
-                            Text("·")
-                            Text(recordingTime(item.snapshot.elapsedSeconds))
-                            Spacer(minLength: 0)
-                            if !badge.isEmpty { Text(badge).fixedSize() }
-                        }.font(.system(size: 11)).foregroundStyle(.secondary)
-                    }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Text(item.title).font(.system(size: 13, weight: active ? .semibold : .medium)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if item.starred { Image(systemName: "star.fill").foregroundStyle(.orange).font(.caption) }
                 }
-            }.padding(.horizontal, 11).padding(.vertical, 11).contentShape(Rectangle())
-                .background(active ? Color.indigo.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                if let hit = hits[item.id], !model.query.isEmpty {
+                    Text(hit.section.label + " · " + hit.excerpt).lineLimit(2).font(.callout).foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 6) {
+                        Text(item.date, format: .dateTime.month().day().hour().minute())
+                        Text("·")
+                        Text(recordingTime(item.snapshot.elapsedSeconds)).monospacedDigit()
+                        Spacer(minLength: 0)
+                        if !badge.isEmpty {
+                            Text(badge).fontWeight(.medium).fixedSize()
+                                .foregroundStyle(summary.pending.contains(item.id) ? MeetingStyle.accent : Color.secondary)
+                        }
+                    }.font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 13).padding(.vertical, 11).contentShape(Rectangle())
+            .background(active ? MeetingStyle.selection : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(alignment: .leading) {
+                if active { Capsule().fill(MeetingStyle.accent).frame(width: 3, height: 27) }
+            }
         }.buttonStyle(.plain).accessibilityLabel(item.title).accessibilityValue(badge).accessibilityAddTraits(active ? .isSelected : [])
             .help(item.title)
             .contextMenu {
@@ -341,16 +343,16 @@ struct LibraryView: View {
             } label: {
                 HStack(spacing: 9) {
                     if action.isBusy { ProgressView().controlSize(.small) }
-                    else { Image(systemName: action.canStart ? "record.circle.fill" : "pip").foregroundStyle(.red) }
+                    else { Image(systemName: action.canStart ? "record.circle.fill" : "pip").font(.system(size: 16)) }
                     Text(action.libraryButtonTitle).fontWeight(.semibold)
                 }.frame(maxWidth: .infinity).frame(height: 36)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
-                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(.secondary.opacity(0.2)))
+                    .foregroundStyle(action.isBusy ? Color.secondary : .white)
+                    .background(action.isBusy ? Color.secondary.opacity(0.10) : MeetingStyle.record, in: RoundedRectangle(cornerRadius: 9))
             }.buttonStyle(.plain).disabled(action.isBusy)
             Button { model.onOpenSettings?() } label: {
                 Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 28, height: 32)
             }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("设置").help("设置  ⌘,")
-        }.padding(.horizontal, 15).frame(height: 62)
+        }.padding(.horizontal, 15).frame(height: 69)
     }
 
     @ViewBuilder

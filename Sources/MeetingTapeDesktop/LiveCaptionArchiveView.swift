@@ -262,7 +262,7 @@ struct LiveCaptionArchiveView: View {
                             HStack(spacing: 8) {
                                 if showSource { Text(segment.source.name) }
                                 if !segment.final { Text("未定稿") }
-                                if highlighted { Text("引用原文").foregroundStyle(Color.accentColor) }
+                                if highlighted { Text("引用原文").foregroundStyle(MeetingStyle.accent) }
                             }.font(.caption).foregroundStyle(.secondary)
                         }
                         switch mode {
@@ -281,10 +281,9 @@ struct LiveCaptionArchiveView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.vertical, 11)
+                .padding(.vertical, 10)
                 .padding(.horizontal, 7)
-                .background(highlighted ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                Divider().opacity(0.5)
+                .background(highlighted ? MeetingStyle.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
             }
         }
 

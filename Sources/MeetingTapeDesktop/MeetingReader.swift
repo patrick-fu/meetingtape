@@ -14,6 +14,7 @@ struct MeetingReader: View {
     @State private var chosen: ReviewSection?
     @State private var editedTitle = ""
     @State private var editingTitle = false
+    @State private var fullTitle = false
     @FocusState private var titleFocused: Bool
     @State private var live: LiveCaptionArchive?
     @State private var liveError: String?
@@ -43,10 +44,10 @@ struct MeetingReader: View {
             if let citation {
                 HStack(spacing: 12) {
                     Button("返回纪要", systemImage: "chevron.left") { navigate(.minutes) }
-                        .buttonStyle(.plain).foregroundStyle(.indigo)
+                        .buttonStyle(.plain).foregroundStyle(MeetingStyle.accent)
                     Text("引用原文 · " + recordingTime(citation.start)).foregroundStyle(.secondary)
                     Spacer()
-                }.padding(.horizontal, 24).frame(height: 36).background(.indigo.opacity(0.065))
+                }.padding(.horizontal, 24).frame(height: 36).background(MeetingStyle.selection)
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -101,7 +102,7 @@ struct MeetingReader: View {
                                 }
                             }
                         }
-                    }.font(.system(size: 14 + textSize.increase)).padding(.horizontal, 30).padding(.top, 22).padding(.bottom, 40)
+                    }.font(.system(size: 15 + textSize.increase)).padding(.horizontal, 32).padding(.top, 25).padding(.bottom, 40)
                         .frame(maxWidth: 940, alignment: .leading).frame(maxWidth: .infinity)
                         .background(ScrollBookmark(place: place, section: current, restore: citation == nil))
                 }.transcriptReaderScrollProxy(proxy)
@@ -146,22 +147,16 @@ struct MeetingReader: View {
     }
 
     private func tools(_ detail: DetailSessionEntry, _ current: ReviewSection) -> some View {
-        HStack(spacing: 15) {
+        HStack(spacing: 6) {
             if collapsed {
                 Button { collapsed = false } label: { Image(systemName: "sidebar.left") }.accessibilityLabel("显示侧栏")
             }
-            ForEach(ReviewSection.allCases) { tab in
-                Button { navigate(tab) } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: tab.icon)
-                        Text(tab.label).fontWeight(.semibold)
-                    }.fixedSize().frame(maxHeight: .infinity)
-                        .foregroundStyle(current == tab ? Color.indigo : Color.secondary)
-                        .overlay(alignment: .bottom) {
-                            if tab == current { Capsule().fill(.indigo).frame(height: 2) }
-                        }.contentShape(Rectangle())
-                }.accessibilityAddTraits(current == tab ? .isSelected : [])
+            Picker("会议内容", selection: Binding(get: { current }, set: { navigate($0) })) {
+                ForEach(ReviewSection.allCases) { tab in
+                    Text(tab.label).tag(tab)
+                }
             }
+            .labelsHidden().pickerStyle(.segmented).frame(width: 239)
             Spacer(minLength: 1)
             Button { model.toggleStar(item.id) } label: {
                 Image(systemName: item.starred ? "star.fill" : "star").foregroundStyle(item.starred ? Color.orange : Color.secondary)
@@ -172,8 +167,7 @@ struct MeetingReader: View {
             } label: { Image(systemName: "square.and.pencil") }
                 .help("编辑纪要").accessibilityLabel("编辑纪要").disabled(!hasMinutes || detail.minutesEditing)
             Button { exporting = true } label: {
-                Label("导出", systemImage: "square.and.arrow.up").fixedSize().padding(.horizontal, 9).frame(height: 27)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(.secondary.opacity(0.28)))
+                Label("导出", systemImage: "square.and.arrow.up").fixedSize()
             }.accessibilityLabel("导出会议").keyboardShortcut("e", modifiers: .command)
             Menu {
                 Button("重命名…") { beginRename() }.disabled(model.libraryReadOnly)
@@ -189,7 +183,7 @@ struct MeetingReader: View {
                 }
             } label: { Image(systemName: "ellipsis").frame(width: 20) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多会议操作").accessibilityIdentifier("meeting.actions")
-        }.buttonStyle(.plain).font(.system(size: 13)).frame(height: 50).padding(.horizontal, 20)
+        }.buttonStyle(QuietButton()).font(.system(size: 13)).frame(height: 56).padding(.horizontal, 22)
     }
 
     private var heading: some View {
@@ -207,13 +201,20 @@ struct MeetingReader: View {
                     .font(.system(size: 25, weight: .bold))
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(item.title).font(.system(size: 25, weight: .bold))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .onTapGesture(count: 2) { beginRename() }.help("双击重命名")
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityAction(named: "重命名") { beginRename() }
+                    if fullTitle {
+                        titleText
+                        disclosure
+                    } else {
+                        ViewThatFits(in: .vertical) {
+                            titleText
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                titleText.lineLimit(2)
+                                disclosure
+                            }
+                        }.frame(maxHeight: 66)
+                    }
                     Button { beginRename() } label: { Image(systemName: "pencil").font(.system(size: 14)) }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("重命名会议")
+                        .buttonStyle(QuietButton()).foregroundStyle(.secondary).accessibilityLabel("重命名会议")
                         .keyboardShortcut("r", modifiers: .command).help("重命名会议  ⌘R")
                         .disabled(model.libraryReadOnly)
                 }
@@ -224,6 +225,20 @@ struct MeetingReader: View {
                 Label("双轨录音", systemImage: "waveform")
             }.foregroundStyle(.secondary).font(.system(size: 12))
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var titleText: some View {
+        Text(item.title).font(.system(size: 25, weight: .semibold))
+            .fixedSize(horizontal: false, vertical: true)
+            .onTapGesture(count: 2) { beginRename() }.help(item.title + " · 双击重命名")
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityAction(named: "重命名") { beginRename() }
+    }
+
+    private var disclosure: some View {
+        Button { fullTitle.toggle() } label: {
+            Image(systemName: fullTitle ? "chevron.up" : "chevron.down")
+        }.buttonStyle(QuietButton()).accessibilityLabel(fullTitle ? "收起标题" : "展开标题")
     }
 
     private func beginRename() {

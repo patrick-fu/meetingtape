@@ -7,9 +7,13 @@ import SwiftUI
 private enum OnboardingStep: Int, CaseIterable {
     case introduction, permissions, models
 
+    var name: String {
+        switch self { case .introduction: "介绍"; case .permissions: "音源"; case .models: "功能" }
+    }
+
     var title: String {
         switch self {
-        case .introduction: "留住会议里的每个决定"
+        case .introduction: "录音、字幕与会议纪要"
         case .permissions: "准备好两路声音"
         case .models: "选择需要的功能"
         }
@@ -113,9 +117,13 @@ struct OnboardingView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 31, height: 31)
-                    .accessibilityHidden(true)
-                Text("MeetingTape").font(.headline)
+                ForEach(OnboardingStep.allCases, id: \.rawValue) { item in
+                    if item.rawValue > 0 { Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary) }
+                    Text(item.name)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(item == step ? MeetingStyle.accent : Color.secondary)
+                        .accessibilityAddTraits(item == step ? .isSelected : [])
+                }
                 Spacer()
                 Button("稍后设置", action: model.finishOnboarding).buttonStyle(.link)
             }.padding(.horizontal, 25).padding(.vertical, 15)
@@ -135,14 +143,8 @@ struct OnboardingView: View {
             footer.padding(.horizontal, 25).padding(.vertical, 14)
         }
         .frame(maxWidth: 625, maxHeight: 575)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(Color.primary.opacity(0.09)) }
-        .shadow(color: .black.opacity(0.09), radius: 20, y: 8)
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            LinearGradient(colors: [.blue.opacity(0.12), .indigo.opacity(0.16)], startPoint: .bottomLeading, endPoint: .topTrailing)
-        }
         .onChange(of: step) { _, _ in playback.stop() }
         .onDisappear { playback.stop() }
         .onAppear(perform: refreshSetup)
@@ -154,24 +156,17 @@ struct OnboardingView: View {
     }
 
     private var footer: some View {
-        ZStack {
-            HStack(spacing: 8) {
-                ForEach(OnboardingStep.allCases, id: \.rawValue) { item in
-                    Circle().fill(item == step ? Color.accentColor : Color.secondary.opacity(0.4)).frame(width: 5, height: 5)
-                }
-            }.accessibilityLabel("第 \(step.rawValue + 1) 步，共 \(OnboardingStep.allCases.count) 步")
-            HStack {
-                if let previous = OnboardingStep(rawValue: step.rawValue - 1) {
-                    Button { step = previous } label: { Label("上一步", systemImage: "chevron.left") }
-                }
-                Spacer()
-                if let next = OnboardingStep(rawValue: step.rawValue + 1) {
-                    Button("继续") { step = next }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                } else {
-                    Button("进入资料库", action: model.finishOnboarding)
-                    Button("开始录音…") { preparing = true }.buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction).disabled(!model.canStart)
-                }
+        HStack {
+            if let previous = OnboardingStep(rawValue: step.rawValue - 1) {
+                Button { step = previous } label: { Label("上一步", systemImage: "chevron.left") }
+            }
+            Spacer()
+            if let next = OnboardingStep(rawValue: step.rawValue + 1) {
+                Button("继续") { step = next }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            } else {
+                Button("进入资料库", action: model.finishOnboarding)
+                Button("开始录音…") { preparing = true }.buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction).disabled(!model.canStart)
             }
         }
     }
@@ -181,14 +176,9 @@ struct OnboardingView: View {
         return Group {
             VStack(spacing: 13) {
                 VStack(alignment: .leading, spacing: 8) {
-                    if playback.playing || playback.progress > 0 {
-                        Text(line.original).font(.system(size: 16, weight: .medium))
-                        Text(playback.translated ? line.translation : "正在翻译…")
-                            .font(.system(size: 15)).foregroundStyle(Color.accentColor)
-                    } else {
-                        Label("试听一段英文会议", systemImage: "waveform").font(.headline)
-                        Text("内置示例会先显示原文，再显示译文。无需开启麦克风。").foregroundStyle(.secondary)
-                    }
+                    Text(line.original).font(.system(size: 16, weight: .medium))
+                    Text(playback.playing && !playback.translated ? "正在翻译…" : line.translation)
+                        .font(.system(size: 15)).foregroundStyle(MeetingStyle.accent)
                 }
                 .padding(17).frame(maxWidth: .infinity, minHeight: 100, alignment: .leading)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
@@ -199,19 +189,21 @@ struct OnboardingView: View {
                         playback.toggle()
                     } label: {
                         Label(playback.playing ? "暂停示例" : "试听双语字幕", systemImage: playback.playing ? "pause.fill" : "play.fill")
-                    }
+                    }.buttonStyle(.borderedProminent)
+                    Spacer()
                     ForEach(OnboardingPlayback.lines.indices, id: \.self) { index in
                         Button(recordingTime(OnboardingPlayback.lines[index].from)) {
                             playback.play(line: index)
                         }
-                        .font(.caption.monospacedDigit())
+                        .buttonStyle(QuietButton(selected: playback.line == index))
+                        .font(.callout.monospacedDigit())
                         .accessibilityLabel("试听第 \(index + 1) 句")
                         .accessibilityAddTraits(playback.line == index ? .isSelected : [])
                     }
                 }.disabled(!model.canStart)
             }.padding(17).background { SettingsSampleBackground() }
             if let error = playback.error { Text(error).font(.caption).foregroundStyle(.orange) }
-            Text("从一段会议录音生成转写和纪要，点击时间就能回听原话。")
+            Text("试听内置示例无需开启麦克风。录音结束后，可以生成转写和纪要，点击时间旁的播放键回听原话。")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }

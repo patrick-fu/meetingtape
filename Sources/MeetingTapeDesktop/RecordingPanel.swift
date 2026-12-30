@@ -5,7 +5,7 @@ import MeetingTapeTranscription
 final class RecordingPanel: NSPanel, NSWindowDelegate {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-    fileprivate static let compactWidth: CGFloat = 356
+    static let compactWidth: CGFloat = 356
     fileprivate static let expandedWidth: CGFloat = 460
     fileprivate static let expandedHeight: CGFloat = 416
     private var currentDisplayID: String?
@@ -138,6 +138,7 @@ private struct RecordingPanelView: View {
                 compactPanel(presentation)
             }
         }
+        .tint(MeetingStyle.accent)
         .onChange(of: captionSize) { _, _ in model.onChange?() }
         .frame(width: expanded ? RecordingPanel.expandedWidth : RecordingPanel.compactWidth,
                height: expanded ? RecordingPanel.expandedHeight : presentation.compactHeight)
@@ -161,7 +162,7 @@ private struct RecordingPanelView: View {
                 pinButton
                 resizeButton(expanded: true)
                 stopButton(presentation, compact: true)
-            }.padding(.horizontal, 12).frame(height: 46)
+            }.padding(.horizontal, 12).frame(height: !captions.anyEnabled && presentation.issues.isEmpty ? 54 : 46)
             ForEach(presentation.issues) { issue in
                 issueRow(issue, presentation: presentation, compact: true) {
                     model.panelExpanded = true
@@ -187,13 +188,8 @@ private struct RecordingPanelView: View {
     }
 
     private func compactLine(_ text: String, translation: Bool, sessionID: String?) -> some View {
-        Text(text)
-            .font(.system(size: 13 + captionSize.increase)).lineLimit(2).truncationMode(.middle)
-            .help(text)
-            .fixedSize(horizontal: false, vertical: true)
-            .foregroundStyle(translation ? Color.blue.opacity(captions.latest?.translation?.state == .pending ? 0.65 : 1) : .primary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel(text)
+        CompactCaptionLine(text: text, translation: translation, size: captionSize,
+                           pending: captions.latest?.translation?.state == .pending)
             .background(alignment: .topLeading) {
                 if let sessionID, let segment = captions.latest,
                    translation ? (segment.translation?.state == .translated || segment.translation?.state == .sameLanguage) : !segment.text.isEmpty {
@@ -206,7 +202,8 @@ private struct RecordingPanelView: View {
     }
 
     private func expandedPanel(_ presentation: RecordingPresentation) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let audioOnly = !captions.anyEnabled && presentation.issues.allSatisfy { $0.kind == .capture }
+        return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     TextField("新录音", text: $model.activeTitle)
@@ -216,25 +213,28 @@ private struct RecordingPanelView: View {
                     pinButton
                     resizeButton(expanded: false)
                 }
-                HStack(spacing: 13) {
-                    recordIndicator(presentation, waveWidth: 90)
-                    Spacer(minLength: 0)
-                    sourceLabel("系统音频", icon: "display", state: presentation.capture.system)
-                    sourceLabel("麦克风", icon: "mic", state: presentation.capture.microphone)
+                if !audioOnly {
+                    HStack(spacing: 13) {
+                        recordIndicator(presentation, waveWidth: 90)
+                        Spacer(minLength: 0)
+                        sources(presentation)
+                    }
                 }
             }.padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 11)
-            Divider()
-            transcript(presentation)
+            if audioOnly {
+                audioMonitor(presentation)
+            } else {
+                Divider()
+                transcript(presentation)
+            }
             Divider()
             HStack(spacing: 10) {
                 Button { captions.setEnabled(!captions.enabled) } label: {
                     Label("原文", systemImage: "captions.bubble")
-                        .foregroundStyle(captions.enabled ? Color.accentColor : .secondary)
-                }.buttonStyle(.bordered).accessibilityLabel(captions.enabled ? "关闭实时原文" : "开启实时原文")
+                }.buttonStyle(QuietButton(selected: captions.enabled)).accessibilityLabel(captions.enabled ? "关闭实时原文" : "开启实时原文")
                 Button { captions.setTranslationEnabled(!captions.translationEnabled) } label: {
                     Label("译文", systemImage: "globe")
-                        .foregroundStyle(captions.translationEnabled ? Color.accentColor : .secondary)
-                }.buttonStyle(.bordered).accessibilityLabel(captions.translationEnabled ? "关闭字幕翻译" : "开启字幕翻译")
+                }.buttonStyle(QuietButton(selected: captions.translationEnabled)).accessibilityLabel(captions.translationEnabled ? "关闭字幕翻译" : "开启字幕翻译")
                 Button {
                     guard let sessionID = presentation.sessionID, model.snapshot?.sessionID == sessionID,
                           captions.sessionID == sessionID else { return }
@@ -260,37 +260,73 @@ private struct RecordingPanelView: View {
                 }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("悬浮窗选项")
                 Spacer(minLength: 0)
                 stopButton(presentation, compact: false)
-            }.font(.system(size: 12)).padding(.horizontal, 14).padding(.vertical, 10)
+            }.font(.system(size: 13)).padding(.horizontal, 14).padding(.vertical, 12)
         }
+    }
+
+    private func sources(_ presentation: RecordingPresentation) -> some View {
+        Group {
+            sourceLabel("系统音频", icon: "display", state: presentation.capture.system)
+            sourceLabel("麦克风", icon: "mic", state: presentation.capture.microphone)
+        }
+    }
+
+    private func audioMonitor(_ presentation: RecordingPresentation) -> some View {
+        let interrupted = presentation.capture.bothUnavailable
+        return VStack(spacing: 17) {
+            HStack(spacing: 7) {
+                if !presentation.busy {
+                    Circle().fill(presentation.issues.isEmpty ? MeetingStyle.record : Color.orange).frame(width: 8, height: 8)
+                }
+                Text(presentation.statusText).font(.system(size: 13, weight: .medium))
+            }
+            Text(recordingTime(presentation.elapsed))
+                .font(.system(size: 48, weight: .medium, design: .rounded)).monospacedDigit()
+                .accessibilityLabel("录音时长").accessibilityValue(recordingTime(presentation.elapsed))
+            if !presentation.busy && !interrupted {
+                LiveWave(levels: model.liveLevels)
+                    .frame(width: 244, height: 52).accessibilityHidden(true)
+            }
+            HStack(spacing: 22) { sources(presentation) }
+            if let issue = presentation.issues.first {
+                Text(issue.detail).font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay { PanelDragRegion().accessibilityHidden(true) }
     }
 
     private func recordIndicator(_ presentation: RecordingPresentation, waveWidth: CGFloat) -> some View {
         HStack(spacing: 8) {
-            Circle().fill(presentation.busy ? Color.secondary : .red).frame(width: 7, height: 7)
+            Circle().fill(presentation.busy ? Color.secondary : presentation.capture.bothUnavailable ? .orange : MeetingStyle.record).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             Text(recordingTime(presentation.elapsed)).font(.system(size: 13, weight: .semibold)).monospacedDigit()
                 .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-            LiveWave(levels: Array(model.liveLevels.suffix(12)))
-                .frame(minWidth: 20, idealWidth: waveWidth, maxWidth: waveWidth, minHeight: 16, maxHeight: 16)
-                .layoutPriority(-1)
-                .accessibilityHidden(true)
+            if presentation.busy {
+                Text(presentation.statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            } else if !presentation.capture.bothUnavailable {
+                LiveWave(levels: Array(model.liveLevels.suffix(12)))
+                    .frame(minWidth: 20, idealWidth: waveWidth, maxWidth: waveWidth, minHeight: 16, maxHeight: 16)
+                    .layoutPriority(-1)
+                    .accessibilityHidden(true)
+            }
         }
         .overlay { PanelDragRegion().accessibilityHidden(true) }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("录音时长")
+        .accessibilityLabel(presentation.busy ? presentation.statusText : "录音时长")
         .accessibilityValue(recordingTime(presentation.elapsed))
     }
 
     private func sourceLabel(_ name: String, icon: String, state: CaptureStatus.SourceState, iconOnly: Bool = false) -> some View {
         let color: Color = switch state {
-        case .available: .teal
+        case .available: MeetingStyle.accent
         case .interrupted: .orange
         default: .secondary
         }
         return HStack(spacing: 4) {
             Image(systemName: icon).foregroundStyle(color)
             if !iconOnly { Text(state == .interrupted ? "\(name)中断" : name).foregroundStyle(.secondary) }
-        }.font(.system(size: 11)).accessibilityElement(children: .ignore)
+        }.font(.system(size: 12)).accessibilityElement(children: .ignore)
             .accessibilityLabel(name).accessibilityValue(state.label).help("\(name) · \(state.label)")
     }
 
@@ -302,14 +338,14 @@ private struct RecordingPanelView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 7) {
-                Label(issue.title, systemImage: "exclamationmark.triangle")
-                    .fontWeight(.semibold).foregroundStyle(.orange)
+                Label(issue.title, systemImage: issue.kind == .capture ? "exclamationmark.triangle.fill" : "captions.bubble")
+                    .fontWeight(.semibold).foregroundStyle(issue.kind == .capture ? Color.orange : .primary)
                 Spacer(minLength: 4)
                 if let action = issue.action {
                     Button(action.label) {
                         if action == .latest { latest() }
                         else { model.performRecordingIssueAction(action, sessionID: presentation.sessionID) }
-                    }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                    }.buttonStyle(.plain).foregroundStyle(MeetingStyle.accent)
                         .disabled(action == .reconnectCaptions && !captions.canRetry)
                 } else if issue.kind == .capture {
                     Text("自动重连中").foregroundStyle(.secondary)
@@ -320,7 +356,7 @@ private struct RecordingPanelView: View {
             }
         }.font(.system(size: compact ? 11 : 12))
             .padding(.horizontal, 10).padding(.vertical, compact ? 5 : 6)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            .background(issue.kind == .capture ? Color.orange.opacity(0.13) : Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
             .help(issue.detail.isEmpty ? issue.title : issue.detail)
     }
 
@@ -347,8 +383,8 @@ private struct RecordingPanelView: View {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(recordingTime(segment.start)).monospacedDigit()
                                         Text(segment.source.name)
-                                    }.font(.system(size: 9)).foregroundStyle(.secondary)
-                                        .frame(width: 46, alignment: .leading).padding(.top, 3)
+                                    }.font(.system(size: 10)).foregroundStyle(.secondary)
+                                        .frame(width: 51, alignment: .leading).padding(.top, 3)
                                     CaptionTextView(
                                         segment: segment, showsOriginal: captions.enabled, showsTranslation: captions.translationEnabled,
                                         displaySessionID: presentation.sessionID,
@@ -357,8 +393,7 @@ private struct RecordingPanelView: View {
                                             captions.acknowledgeDisplay(segment, sessionID: sessionID, original: !translation, translation: translation, at: date, uptime: uptime)
                                         }
                                     ).frame(maxWidth: .infinity, alignment: .leading)
-                                }.padding(.vertical, 9)
-                                    .overlay(alignment: .bottom) { Divider() }
+                                }.padding(.vertical, 11)
                                     .id(segment.id)
                             }
                         }
@@ -449,9 +484,9 @@ private struct RecordingPanelView: View {
         let title = model.panelPinned ? "取消置顶" : "置顶"
         return Button { model.panelPinned.toggle() } label: {
             Image(systemName: model.panelPinned ? "pin.fill" : "pin").font(.system(size: 12))
-                .foregroundStyle(model.panelPinned ? Color.accentColor : .secondary)
+                .foregroundStyle(model.panelPinned ? MeetingStyle.accent : .secondary)
                 .frame(width: 28, height: 28)
-                .background(model.panelPinned ? Color.accentColor.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .background(model.panelPinned ? MeetingStyle.accent.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 7))
         }.buttonStyle(.plain).accessibilityLabel(title).help(title)
     }
 
@@ -470,15 +505,15 @@ private struct RecordingPanelView: View {
                     ProgressView().controlSize(.small).scaleEffect(0.65).frame(width: 14, height: 14)
                 } else {
                     RoundedRectangle(cornerRadius: 2).fill(.white).frame(width: 9, height: 9)
+                    if !compact { Text("停止").font(.system(size: 12, weight: .semibold)) }
                 }
-                if !compact { Text("停止").font(.system(size: 12, weight: .semibold)) }
-            }.frame(minWidth: compact ? 30 : 62, minHeight: 30)
+            }.frame(minWidth: compact ? 30 : 74, minHeight: compact ? 30 : 32)
                 .foregroundStyle(.white)
-                .background(presentation.canStop ? Color.red : Color.secondary,
+                .background(presentation.canStop ? MeetingStyle.record : Color.secondary,
                             in: RoundedRectangle(cornerRadius: compact ? 15 : 8))
         }.buttonStyle(.plain).disabled(!presentation.canStop)
             .accessibilityLabel(presentation.canStop ? "停止录音" : presentation.statusText)
-            .help("停止录音并保存")
+            .help(presentation.canStop ? "停止录音并保存" : presentation.statusText)
     }
 }
 
@@ -550,7 +585,7 @@ private struct LiveWave: View {
             for (index, level) in levels.enumerated() {
                 let height = max(2, level * size.height)
                 let rect = CGRect(x: Double(index) * step, y: (size.height - height) / 2, width: min(3, step - 1), height: height)
-                context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(.secondary.opacity(0.6)))
+                context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(MeetingStyle.accent.opacity(0.85)))
             }
         }.animation(.easeOut(duration: 0.25), value: levels)
     }

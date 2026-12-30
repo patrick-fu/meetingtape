@@ -6,6 +6,7 @@ struct ReviewTransport: View {
     let token: UUID?
     let enabled: Bool
     @State private var tracks = false
+    @State private var hover: CGFloat?
 
     private var playback: PlaybackState { model.playback }
     private var duration: Double { max(0.001, playback.duration > 0 ? playback.duration : item.snapshot.elapsedSeconds) }
@@ -16,11 +17,11 @@ struct ReviewTransport: View {
                 Group {
                     HStack {
                         Text("系统音频").frame(width: 60)
-                        RecordedWave(levels: playback.waveform.system, color: .indigo)
+                        RecordedWave(levels: playback.waveform.system, color: MeetingStyle.accent)
                     }
                     HStack {
                         Text("麦克风").frame(width: 60)
-                        RecordedWave(levels: playback.waveform.microphone, color: .teal)
+                        RecordedWave(levels: playback.waveform.microphone, color: .blue)
                     }
                 }.font(.caption).frame(height: 21)
             }
@@ -28,12 +29,13 @@ struct ReviewTransport: View {
                 Button { move(to: playback.seconds - 10) } label: { Image(systemName: "gobackward.10") }.accessibilityLabel("后退 10 秒")
                 Button { model.togglePlayback(selectionToken: token) } label: {
                     Image(systemName: playback.playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: 15)).foregroundStyle(.white).frame(width: 37,height: 37).background(.indigo, in: Circle())
+                        .font(.system(size: 16)).foregroundStyle(Color(nsColor: .textBackgroundColor))
+                        .frame(width: 39, height: 39).background(MeetingStyle.accent, in: Circle())
                 }.accessibilityLabel(playback.playing ? "暂停" : "播放").help("播放或暂停  空格")
                 Button { move(to: playback.seconds + 10) } label: { Image(systemName: "goforward.10") }.accessibilityLabel("前进 10 秒")
-                Text(recordingTime(playback.seconds)).font(.caption.monospacedDigit())
+                Text(recordingTime(playback.seconds)).font(.system(size: 12, weight: .medium).monospacedDigit())
                 timeline
-                Text(recordingTime(duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(recordingTime(duration)).font(.system(size: 12, weight: .medium).monospacedDigit()).foregroundStyle(.secondary)
                 Menu {
                     ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2], id: \.self) { value in
                         Button { model.playbackRate = value } label: {
@@ -48,7 +50,7 @@ struct ReviewTransport: View {
                 Button { tracks.toggle() } label: { Image(systemName: "slider.horizontal.3") }
                     .accessibilityLabel(tracks ? "收起双轨波形" : "展开双轨波形")
             }.font(.system(size: 16)).buttonStyle(.plain).disabled(!enabled)
-        }.padding(.horizontal, 20).padding(.vertical, 12)
+        }.padding(.horizontal, 22).padding(.vertical, 15)
     }
 
     private var timeline: some View {
@@ -60,12 +62,28 @@ struct ReviewTransport: View {
                 if values.isEmpty {
                     Capsule().fill(.tertiary).frame(height: 3)
                 } else {
-                    RecordedWave(levels: values, color: .secondary.opacity(0.35))
-                    RecordedWave(levels: values, color: .indigo)
+                    RecordedWave(levels: values, color: .secondary.opacity(0.46))
+                    RecordedWave(levels: values, color: MeetingStyle.accent)
                         .mask(alignment: .leading) { Rectangle().frame(width: width * min(1, playback.seconds / duration)) }
                 }
-                Rectangle().fill(.indigo).frame(width: 2).offset(x: width * min(1, playback.seconds / duration))
-            }.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                Rectangle().fill(MeetingStyle.accent).frame(width: 2).offset(x: width * min(1, playback.seconds / duration))
+                if let hover, enabled {
+                    let x = min(width, max(0, hover))
+                    Rectangle().fill(.secondary).frame(width: 1).offset(x: x)
+                    Text(recordingTime(x / max(width, 1) * duration))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Color(nsColor: .textBackgroundColor))
+                        .frame(width: 64, height: 22).background(Color.primary, in: Capsule())
+                        .offset(x: max(0, min(width - 64, x - 32)), y: -31)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                if case let .active(location) = phase { hover = location.x }
+                else { hover = nil }
+            }
+            .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
                 guard enabled else { return }
                 move(to: drag.location.x / max(width, 1) * duration)
             })

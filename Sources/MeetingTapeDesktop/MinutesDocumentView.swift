@@ -97,28 +97,33 @@ struct MinutesDocumentView: View {
     let review: Set<Int>
     let canCheckTasks: Bool
     let onCitation: (Int) -> Void
+    let onPlay: ((TranscriptCitation) -> Void)?
     let onTask: (Int, Bool) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 28) {
+        VStack(alignment: .leading, spacing: 25) {
             ForEach(document.sections) { section in
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 9) {
                     if !section.heading.isEmpty {
                         HStack(spacing: 10) {
                             Image(systemName: icon(section.kind))
-                                .foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(MeetingStyle.accent).accessibilityHidden(true)
                             Text(section.heading).accessibilityAddTraits(.isHeader)
                             if section.taskCount > 0 {
                                 Text("\(section.completed) / \(section.taskCount)")
                                     .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
                             }
-                        }.font(.title3.weight(.semibold))
+                        }.font(.system(size: 16, weight: .semibold))
                     }
                     ForEach(section.rows) { row in
                         rowView(row, overview: section.kind == .overview)
-                        if row.isTask && row.id != section.rows.last?.id { Divider() }
                     }
                 }
+                .padding(.vertical, section.kind == .overview ? 14 : 0)
+                .padding(.horizontal, section.kind == .overview ? 16 : 0)
+                .background(section.kind == .overview ? MeetingStyle.accent.opacity(0.065) : .clear,
+                            in: RoundedRectangle(cornerRadius: 12))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -133,12 +138,12 @@ struct MinutesDocumentView: View {
                 }
                 .toggleStyle(.checkbox).labelsHidden().disabled(!canCheckTasks)
             } else if row.bulleted && !overview {
-                Text("•").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                Text("•").foregroundStyle(MeetingStyle.accent).frame(width: 16).accessibilityHidden(true)
             }
             if !row.text.isEmpty {
                 let text = (try? AttributedString(markdown: row.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(row.text)
                 Text(text)
-                    .lineSpacing(4)
+                    .lineSpacing(5)
                     .strikethrough(row.completed)
                     .foregroundStyle(row.completed || row.quote ? .secondary : .primary)
                     .textSelection(.enabled)
@@ -149,37 +154,47 @@ struct MinutesDocumentView: View {
                 Text(row.metadata).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if !row.references.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 5) { references(row) }
-                    VStack(alignment: .trailing, spacing: 4) { references(row) }
-                }
+                VStack(alignment: .trailing, spacing: 4) { references(row) }.fixedSize()
             }
         }
         .padding(.leading, row.quote ? 16 : 0)
-        .padding(.vertical, row.isTask ? 3 : 0)
     }
 
     private func references(_ row: MinutesDocument.Row) -> some View {
         ForEach(Array(row.references.enumerated()), id: \.offset) { _, index in
             if citations.indices.contains(index) {
-                Button { onCitation(index) } label: {
-                    Label(minutesTime(citations[index].start), systemImage: review.contains(index) ? "exclamationmark.circle" : "play.fill")
-                        .font(.caption.weight(.semibold)).monospacedDigit()
-                        .padding(.horizontal, 7).padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                let citation = citations[index]
+                let time = minutesTime(citation.start)
+                let needsReview = review.contains(index)
+                HStack(spacing: 0) {
+                    Button { onCitation(index) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: needsReview ? "exclamationmark.circle" : "quote.opening")
+                            Text(time).monospacedDigit()
+                        }.padding(.horizontal, 6).frame(height: 24).contentShape(Rectangle())
+                    }
+                    .help(needsReview ? "核对引文" : "查看引用原文")
+                    .accessibilityLabel((needsReview ? "核对引文 " : "查看引文 ") + time)
+                    if let onPlay {
+                        Divider().frame(height: 12)
+                        Button { onPlay(citation) } label: {
+                            Image(systemName: "play.fill").font(.system(size: 9))
+                                .frame(width: 25, height: 24).contentShape(Rectangle())
+                        }.help("从 \(time) 回听").accessibilityLabel("从 \(time) 回听")
+                    }
                 }
+                .font(.system(size: 11, weight: .medium))
                 .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                .help(review.contains(index) ? "核对引文" : "查看引文与回听")
-                .accessibilityLabel((review.contains(index) ? "核对引文 " : "查看引文 ") + minutesTime(citations[index].start))
+                .foregroundStyle(needsReview ? Color.orange : MeetingStyle.accent)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
             }
         }
     }
 
     private func icon(_ kind: MinutesDocument.Section.Kind) -> String {
         switch kind {
-        case .overview: "sparkles"
-        case .decisions: "checkmark.circle"
+        case .overview: "text.quote"
+        case .decisions: "checkmark.seal"
         case .tasks: "checklist"
         case .other: "text.alignleft"
         }

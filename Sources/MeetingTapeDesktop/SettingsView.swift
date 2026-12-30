@@ -45,18 +45,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
-    var color: Color {
-        switch self {
-        case .general, .about: .gray
-        case .recording: .red
-        case .captions: .indigo
-        case .post: .teal
-        case .minutes: .purple
-        case .models, .storage: .blue
-        case .terms: .orange
-        }
-    }
-
     func matches(_ query: String) -> Bool {
         let keywords: String
         switch self {
@@ -174,6 +162,7 @@ struct SettingsView: View {
             }.background(Color(nsColor: .textBackgroundColor))
         }
         .frame(minWidth: onFinish == nil ? 790 : 0, minHeight: onFinish == nil ? 540 : 0)
+        .tint(MeetingStyle.accent)
         .onChange(of: appearance) { _, value in value.apply() }
         .onChange(of: section) { _, _ in modal = nil; refreshSetupStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshSetupStatus() }
@@ -203,12 +192,12 @@ struct SettingsView: View {
             if section == .captions {
                 Button { modal = .preview } label: { Label("预览悬浮窗", systemImage: "macwindow") }
             }
-        }.padding(.horizontal, 28).padding(.top, onFinish == nil ? 36 : 18).padding(.bottom, 16)
+        }.padding(.horizontal, 30).padding(.top, 22).padding(.bottom, 22)
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("设置").font(.headline).padding(.leading, 10).padding(.top, 40)
+            Text("设置").font(.system(size: 17, weight: .semibold)).padding(.leading, 9).padding(.top, 24)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
                 TextField("查找设置", text: $query).textFieldStyle(.plain).focused($searching)
@@ -219,21 +208,22 @@ struct SettingsView: View {
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除设置搜索")
                 }
             }
-            .padding(7).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 9).frame(height: 34).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(searching ? MeetingStyle.accent : Color.primary.opacity(0.10)))
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(matches) { item in
                         if query.isEmpty && (item == .models || item == .about) { Divider().padding(.vertical, 4) }
                         Button { model.settingsSection = item } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: item.symbol).font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(.white).frame(width: 23, height: 23)
-                                    .background(item.color, in: RoundedRectangle(cornerRadius: 6))
-                                Text(item.name).font(.body.weight(.medium))
+                                Image(systemName: item.symbol).font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(section == item ? MeetingStyle.accent : Color.secondary)
+                                    .frame(width: 22, height: 22).accessibilityHidden(true)
+                                Text(item.name).font(.system(size: 13, weight: section == item ? .semibold : .regular))
                             }
-                            .foregroundStyle(section == item ? Color.accentColor : .primary)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 5)
-                            .background(section == item ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                            .foregroundStyle(section == item ? MeetingStyle.accent : .primary)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 9).padding(.vertical, 7)
+                            .background(section == item ? MeetingStyle.selection : .clear, in: RoundedRectangle(cornerRadius: 7))
                             .contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityAddTraits(section == item ? .isSelected : [])
                     }
@@ -242,7 +232,7 @@ struct SettingsView: View {
             }
             Button { returnToLibrary() } label: { Label("返回资料库", systemImage: "chevron.left") }
                 .buttonStyle(.plain).foregroundStyle(.secondary).padding(.leading, 8).padding(.bottom, 14)
-        }.padding(.horizontal, 13).frame(width: 205).background(Color(nsColor: .windowBackgroundColor))
+        }.padding(.horizontal, 13).frame(width: 208).background(MeetingStyle.sidebar)
     }
 
     private func returnToLibrary() {
@@ -447,14 +437,19 @@ struct SettingsView: View {
             HStack {
                 Label("00:32", systemImage: "waveform").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
-                if model.panelPinned { Image(systemName: "pin.fill").foregroundStyle(Color.accentColor).accessibilityLabel("已置顶") }
+                if model.panelPinned { Image(systemName: "pin.fill").foregroundStyle(MeetingStyle.accent).accessibilityLabel("已置顶") }
+                if !captions.anyEnabled { Text("原文和译文均已关闭").font(.callout).foregroundStyle(.secondary) }
             }
-            if captions.enabled { Text(source).font(.system(size: 14 + captionSize.increase)) }
-            if captions.translationEnabled { Text(line).font(.system(size: 14 + captionSize.increase)).foregroundStyle(Color.accentColor) }
-            if !captions.anyEnabled { Text("原文和译文均已关闭").font(.callout).foregroundStyle(.secondary) }
+            if captions.anyEnabled {
+                Text("系统音频").font(.system(size: 10)).foregroundStyle(.secondary)
+                if captions.enabled { CompactCaptionLine(text: source, translation: false, size: captionSize) }
+                if captions.translationEnabled { CompactCaptionLine(text: line, translation: true, size: captionSize) }
+            }
         }
-        .padding(14).frame(maxWidth: 400, alignment: .leading)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 14)
+        .frame(width: RecordingPanel.compactWidth, height: captions.compactHeight, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
         .padding(.horizontal, 22).padding(.vertical, 17)
         .frame(maxWidth: .infinity)
         .background { SettingsSampleBackground() }
@@ -566,7 +561,9 @@ struct SettingsView: View {
     }
 
     private func shortcut(_ title: String) -> some View {
-        Text(title).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+        Text(title).font(.system(size: 12, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
+            .padding(.horizontal, 7).frame(minWidth: 44, minHeight: 23)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
     }
 }
 

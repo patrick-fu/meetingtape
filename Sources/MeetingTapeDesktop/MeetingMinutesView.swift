@@ -64,7 +64,7 @@ struct MeetingMinutesView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: 16) {
             if !hasUniqueIdentity {
                 Label("会议标识无效或重复，无法打开纪要。", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
@@ -137,7 +137,9 @@ struct MeetingMinutesView: View {
                 Button { generate() } label: { Label("重新生成", systemImage: "arrow.clockwise") }
                     .disabled(busy || editing || saving)
             }
-        }.controlSize(.small)
+        }
+        .buttonStyle(QuietButton()).font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, -7)
     }
 
     @ViewBuilder private var status: some View {
@@ -194,6 +196,7 @@ struct MeetingMinutesView: View {
             MinutesDocumentView(document: document, citations: version.citations, review: review,
                                 canCheckTasks: !saving && draftKey.map { drafts.isRestored($0) && drafts.drafts[$0] == nil } == true,
                                 onCitation: { panel = .citation(version.id, $0) },
+                                onPlay: canPlay ? { play($0) } : nil,
                                 onTask: { id, completed in
                 if let body = document.settingTask(id, completed: completed) {
                     perform { try await minutes.edit(sessionID: sessionID, body: body, parentID: version.id) }

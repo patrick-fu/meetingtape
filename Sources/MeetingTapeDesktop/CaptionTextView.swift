@@ -20,15 +20,15 @@ struct CaptionTextView: View {
             if showsTranslation, let translation = segment.translation {
                 switch translation.state {
                 case .translated:
-                    Text(SubtitleLanguage.name(translation.targetLanguage)).font(.system(size: 9)).foregroundStyle(.tertiary)
-                    Text(translation.text ?? "").font(.system(size: 13 + size.increase)).foregroundStyle(.blue).textSelection(.enabled)
+                    Text(SubtitleLanguage.name(translation.targetLanguage)).font(.system(size: 10)).foregroundStyle(.secondary)
+                    Text(translation.text ?? "").font(.system(size: 13 + size.increase)).foregroundStyle(MeetingStyle.accent).textSelection(.enabled)
                         .background(alignment: .topLeading) { acknowledgement(translation: true) }
                 case .sameLanguage:
                     if !originalVisible { Text(segment.targetText ?? "").font(.system(size: 14 + size.increase)).textSelection(.enabled) }
-                    Text("无需翻译").font(.system(size: 9)).foregroundStyle(.tertiary)
+                    Text("无需翻译").font(.system(size: 10)).foregroundStyle(.secondary)
                         .background(alignment: .topLeading) { acknowledgement(translation: true) }
                 case .pending:
-                    if let text = translation.text { Text(text).font(.system(size: 13 + size.increase)).foregroundStyle(.blue.opacity(0.5)).textSelection(.enabled) }
+                    if let text = translation.text { Text(text).font(.system(size: 13 + size.increase)).foregroundStyle(MeetingStyle.accent.opacity(0.7)).textSelection(.enabled) }
                     Text(translation.text == nil ? "正在翻译…" : "更新中…").font(.system(size: 11)).foregroundStyle(.tertiary)
                 case .failed, .interrupted:
                     if let text = translation.text { Text(text).font(.system(size: 13 + size.increase)).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -45,5 +45,22 @@ struct CaptionTextView: View {
                 onDisplay(translation, date, uptime)
             }.frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityHidden(true)
         }
+    }
+}
+
+struct CompactCaptionLine: View {
+    let text: String
+    let translation: Bool
+    let size: SettingsTextSize
+    var pending = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 13 + size.increase)).lineLimit(2).truncationMode(.middle)
+            .help(text)
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(translation ? MeetingStyle.accent.opacity(pending ? 0.65 : 1) : .primary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel(text)
     }
 }
