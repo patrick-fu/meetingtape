@@ -25,6 +25,8 @@ class Run:
         state = directory / "state"
         state.mkdir(mode=0o700)
         self.env["MEETINGTAPE_STATE_DIR"] = str(state)
+        self.env["MEETINGTAPE_LIBRARY_DIR"] = str(directory / "library")
+        self.env["MEETINGTAPE_TRANSCRIPTION_DIR"] = str(directory / "transcription")
 
     def command(self, args, expected=0, timeout=60):
         result = subprocess.run([str(x) for x in args], env=self.env, capture_output=True,
@@ -54,7 +56,7 @@ def media(run, path, channels, raw=False):
     assert stream["sample_rate"] == "48000" and stream["channels"] == channels, info
     assert stream["codec_name"] == ("pcm_f32le" if raw else "aac"), info
     decoded = run.directory / (path.stem + ".f32")
-    run.command(["ffmpeg", "-v", "error", "-y", "-i", path,
+    run.command(["ffmpeg", "-v", "error", "-xerror", "-y", "-i", path,
                  "-f", "f32le", "-acodec", "pcm_f32le", decoded])
     values = array.array("f")
     values.frombytes(decoded.read_bytes())
@@ -99,6 +101,14 @@ def recover(run, binary, directory, out, manifest):
     added = [p for p in out.iterdir() if p.suffix == ".m4a" and p not in existing]
     assert len(added) == 1
     main = added[0]
+    result = verify_output(run, main, audio, raw, manifest)
+    assert result["metadata"].get("recoveryNote")
+    for path, value in existing.items():
+        assert identity(path) == value
+    return result
+
+
+def verify_output(run, main, audio, raw, manifest):
     decoded, info = media(run, main, 2)
     assert abs(len(decoded) // 2 - manifest["timelineFrames"]) <= 4096
     compare_prefix(audio, decoded, manifest["spans"], 2)
@@ -107,21 +117,28 @@ def recover(run, binary, directory, out, manifest):
     assert Path(metadata["outputPath"]).resolve(strict=True) == main.resolve(strict=True)
     assert metadata["committedSeconds"] == manifest["timelineFrames"] / 48000
     assert metadata["degradedIntervals"] == manifest["snapshot"]["degradedIntervals"]
-    assert metadata.get("recoveryNote")
     if manifest.get("rawFile"):
         raw_values, _ = media(run, Path(metadata["rawOutputPath"]), 1, raw=True)
+        assert len(raw_values) == manifest["timelineFrames"]
         compare_prefix(raw, raw_values, manifest["spans"], 1, lossy=False)
-    for path, value in existing.items():
-        assert identity(path) == value
+        last = manifest["spans"][-1] if manifest["spans"] else {"startFrame": 0, "frameCount": 0}
+        assert not any(raw_values[last["startFrame"] + last["frameCount"]:])
     return {"output": identity(main), "format": info, "metadata": metadata}
 
 
-def offline_recovery(run, binary, root, out):
-    fixture = run.directory / "recovery-fixture"
-    run.command(["swiftc", "-swift-version", "6", "-target", "arm64-apple-macosx14.2",
-                 root / "Sources/MeetingTapeCore/SessionModels.swift",
-                 root / "Sources/MeetingTapeCore/RecoveryStore.swift",
-                 root / "Tests/Fixtures/RecoveryFixture.swift", "-o", fixture])
+def offline_stop(run, fixture, mode):
+    out = run.directory / mode
+    source = out / "live.recovery"
+    source.mkdir(mode=0o700, parents=True)
+    snapshot = json.loads(run.command([fixture, source, mode]).stdout)
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert not source.exists()
+    result = verify_output(run, Path(snapshot["outputPath"]), out / "audio.caf", out / "microphone.caf", manifest)
+    assert not result["metadata"].get("recoveryNote")
+    return result
+
+
+def offline_recovery(run, binary, fixture, out):
     source = run.directory / "synthetic-crash"
     source.mkdir(mode=0o700)
     child = subprocess.Popen([str(fixture), str(source)], stdout=subprocess.PIPE,
@@ -216,7 +233,13 @@ def main():
         run.command([binary, "doctor", "--out", out])
         status = json.loads(run.command([binary, "status", "--json"]).stdout)
         assert status["state"] == "idle", status
-        details["synthetic_recovery"] = offline_recovery(run, binary, root, out)
+        fixture = run.directory / "recovery-fixture"
+        run.command(["swiftc", "-swift-version", "6", "-target", "arm64-apple-macosx14.2",
+                     root / "Sources/MeetingTapeCore/SessionModels.swift",
+                     root / "Sources/MeetingTapeCore/RecoveryStore.swift",
+                     root / "Tests/Fixtures/RecoveryFixture.swift", "-o", fixture])
+        details["synthetic_stop"] = {mode: offline_stop(run, fixture, mode) for mode in ("continuous", "gap", "discard", "discard-raw")}
+        details["synthetic_recovery"] = offline_recovery(run, binary, fixture, out)
         if args.record:
             details["live_recording"] = live_recording(run, binary, out, args.seconds)
         details["unverified"] = ["independent source identity", "real-world 3A quality", "device changes",

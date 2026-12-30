@@ -34,7 +34,7 @@ public enum RecoveryDirectoryEntry: Sendable, Equatable {
 }
 
 final class RecoveryStore {
-    private struct Span: Codable {
+    private struct Span: Codable, Sendable {
         var startFrame: Int64
         var frameCount: Int64
 
@@ -79,6 +79,8 @@ final class RecoveryStore {
     private let rawFD: Int32?
     private var manifest: Manifest
     private var state = State.active
+    private let liveAudio: LiveEncoder?
+    private let liveMicrophone: LiveEncoder?
 
     init(directory: URL, keepRaw: Bool, snapshot: SessionSnapshot) throws {
         let directory = directory.standardizedFileURL.resolvingSymlinksInPath()
@@ -113,6 +115,10 @@ final class RecoveryStore {
         self.lockFD = lockFD
         self.audioFD = audioFD
         self.rawFD = rawFD
+        self.liveAudio = LiveEncoder(source: audioFD, directory: directory, sessionID: snapshot.sessionID, channels: 2)
+        self.liveMicrophone = rawFD.flatMap {
+            LiveEncoder(source: $0, directory: directory, sessionID: snapshot.sessionID, channels: 1)
+        }
         self.manifest = Manifest(rawFile: keepRaw ? "microphone.caf" : nil,
                                  audioFrames: 0, timelineFrames: 0, spans: [], snapshot: snapshot)
         try checkpoint(snapshot)
@@ -148,6 +154,8 @@ final class RecoveryStore {
         self.lockFD = lockFD
         self.audioFD = audioFD
         self.rawFD = rawFD
+        self.liveAudio = nil
+        self.liveMicrophone = nil
         self.manifest = manifest
     }
 
@@ -226,6 +234,10 @@ final class RecoveryStore {
             }
             try Self.replaceManifest(data, in: directoryFD, directory: directory)
             manifest = next
+            if (snapshot.state == .recording || snapshot.state == .interrupted), next.audioFrames > 0 {
+                liveAudio?.advance(next.spans)
+                liveMicrophone?.advance(next.spans)
+            }
             return next.timelineFrames
         } catch {
             state = .failed(String(describing: error))
@@ -451,9 +463,11 @@ final class RecoveryStore {
         let rawStage = "." + rawName + ".partial.caf"
         let metadataStage = "." + metadataName + ".partial"
         do {
-            try writeTrack(from: audioFD, channels: 2, to: outputDirectory.appendingPathComponent(audioStage), aac: true)
+            try stageTrack(liveAudio, source: audioFD, channels: 2,
+                           at: outputDirectory.appendingPathComponent(audioStage), in: outputFD)
             if let rawFD {
-                try writeTrack(from: rawFD, channels: 1, to: outputDirectory.appendingPathComponent(rawStage), aac: false)
+                try stageTrack(liveMicrophone, source: rawFD, channels: 1,
+                               at: outputDirectory.appendingPathComponent(rawStage), in: outputFD)
             }
             try Self.publish(audioStage, as: audioName, in: outputFD, directory: directory)
             if rawFD != nil { try Self.publish(rawStage, as: rawName, in: outputFD, directory: directory) }
@@ -477,7 +491,9 @@ final class RecoveryStore {
             try Self.publish(metadataStage, as: metadataName, in: outputFD, directory: directory)
             try Self.sync(outputFD, directory: directory)
             state = .finalized
-            for name in ["audio.caf", "microphone.caf", "manifest.json"] {
+            for name in ["audio.caf", "microphone.caf", "manifest.json",
+                         LiveEncoder.filename(for: manifest.snapshot.sessionID, channels: 2),
+                         LiveEncoder.filename(for: manifest.snapshot.sessionID, channels: 1)] {
                 unlinkat(directoryFD, name, 0)
             }
             for name in [audioStage, rawStage, metadataStage] {
@@ -489,70 +505,193 @@ final class RecoveryStore {
         }
     }
 
-    private func writeTrack(from sourceFD: Int32, channels: Int, to url: URL, aac: Bool) throws {
-        let reservation = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard reservation >= 0 else { throw error("Cannot reserve encoded output: \(Self.systemReason())") }
-        close(reservation)
-        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Self.sampleRate,
-                                   channels: AVAudioChannelCount(channels), interleaved: true)!
-        let settings: [String: Any] = aac
-            ? [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: Self.sampleRate,
-               AVNumberOfChannelsKey: channels, AVEncoderBitRateKey: 192_000]
-            : format.settings
-        var writer: AVAudioFile? = try AVAudioFile(forWriting: url, settings: settings,
-                                                  commonFormat: .pcmFormatFloat32, interleaved: true)
-        defer { writer = nil }
-        let capacity: AVAudioFrameCount = 8_192
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity),
-              let samples = buffer.mutableAudioBufferList.pointee.mBuffers.mData else {
-            throw error("Cannot allocate an encoding buffer")
+    private func stageTrack(_ encoder: LiveEncoder?, source: Int32, channels: Int, at url: URL, in outputFD: Int32) throws {
+        if encoder?.finish(manifest, in: directoryFD, to: outputFD, stage: url.lastPathComponent) == true { return }
+        let track = try TrackWriter(url: url, channels: channels, directory: directory)
+        do {
+            try track.finish(source, manifest: manifest)
+        } catch {
+            if track.isOriginalFile { unlinkat(outputFD, url.lastPathComponent, 0) }
+            throw error
         }
-        func writeFrames(_ count: Int64, compactOffset: Int64?) throws {
-            var remaining = count
-            var offset = compactOffset ?? 0
-            while remaining > 0 {
-                let frames = Int(min(remaining, Int64(capacity)))
+    }
+
+    private final class LiveEncoder: @unchecked Sendable {
+        private let channels: Int
+        private let name: String
+        private let source: Int32
+        private let directory: URL
+        private let work = DispatchGroup()
+        private var track: TrackWriter?
+        private var disabled = false
+
+        static func filename(for sessionID: String, channels: Int) -> String {
+            sessionID + (channels == 2 ? ".partial.m4a" : ".partial.caf")
+        }
+
+        init?(source: Int32, directory: URL, sessionID: String, channels: Int) {
+            self.name = Self.filename(for: sessionID, channels: channels)
+            self.channels = channels
+            self.source = fcntl(source, F_DUPFD_CLOEXEC, 0)
+            self.directory = directory
+            if self.source < 0 { return nil }
+        }
+
+        deinit {
+            discard()
+            close(source)
+        }
+
+        // Only the session submits work. A busy encoder skips this checkpoint and catches up from disk.
+        func advance(_ spans: [Span]) {
+            guard work.wait(timeout: .now()) == .success, !disabled else { return }
+            DispatchQueue.global(qos: .utility).async(group: work) { [self] in
+                do {
+                    var volume = statfs()
+                    let reserve: UInt64 = (channels == 2 ? 256 : 1_024) * 1_024 * 1_024
+                    let pending = (spans.last?.endFrame ?? 0) - (track?.cursor ?? 0)
+                    let requiredBytes = reserve + UInt64(pending) * UInt64(channels * MemoryLayout<Float>.size)
+                    guard fstatfs(source, &volume) == 0, volume.f_bsize > 0,
+                          volume.f_bavail > requiredBytes / UInt64(volume.f_bsize) else {
+                        discard()
+                        return
+                    }
+                    if track == nil {
+                        track = try TrackWriter(url: directory.appendingPathComponent(name),
+                                                channels: channels, directory: directory)
+                    }
+                    try track?.append(source, spans: spans)
+                } catch {
+                    discard()
+                }
+            }
+        }
+
+        func finish(_ manifest: Manifest, in directoryFD: Int32, to outputFD: Int32, stage: String) -> Bool {
+            guard work.wait(timeout: .now() + .milliseconds(250)) == .success,
+                  let track, track.isOriginalFile else { return false }
+            defer { discard() }
+            do {
+                try track.finish(source, manifest: manifest)
+                return track.isOriginalFile && linkat(directoryFD, name, outputFD, stage, 0) == 0
+            } catch {
+                return false
+            }
+        }
+
+        private func discard() {
+            disabled = true
+            if let track, track.isOriginalFile { unlink(track.url.path) }
+            track = nil
+        }
+    }
+
+    private final class TrackWriter {
+        let url: URL
+        private let directory: URL
+        private let channels: Int
+        private var writer: AVAudioFile?
+        private let buffer: AVAudioPCMBuffer
+        private var identity = stat()
+        private(set) var cursor: Int64 = 0
+        private var compactOffset: Int64 = 0
+        private var spanIndex = 0
+
+        var isOriginalFile: Bool {
+            var info = stat()
+            return lstat(url.path, &info) == 0 && info.st_dev == identity.st_dev && info.st_ino == identity.st_ino
+        }
+
+        init(url: URL, channels: Int, directory: URL) throws {
+            self.url = url
+            self.channels = channels
+            self.directory = directory
+            let reservation = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard reservation >= 0 else {
+                throw RecoveryStore.error("Cannot reserve encoded output: \(systemReason())", directory: directory)
+            }
+            close(reservation)
+            let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                       channels: AVAudioChannelCount(channels), interleaved: true)!
+            let settings: [String: Any] = channels == 2
+                ? [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: sampleRate,
+                   AVNumberOfChannelsKey: channels, AVEncoderBitRateKey: 192_000]
+                : format.settings
+            writer = try AVAudioFile(forWriting: url, settings: settings,
+                                     commonFormat: .pcmFormatFloat32, interleaved: true)
+            guard lstat(url.path, &identity) == 0, identity.st_mode & S_IFMT == S_IFREG,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_192) else {
+                throw RecoveryStore.error("Cannot prepare the encoded track", directory: directory)
+            }
+            self.buffer = buffer
+        }
+
+        func append(_ source: Int32, spans: [Span], final: Bool = false) throws {
+            // The last span can grow. Silence after it is provisional until the final checkpoint.
+            while spanIndex < spans.count {
+                let span = spans[spanIndex]
+                if cursor < span.startFrame { try write(until: span.startFrame, from: nil) }
+                let last = spanIndex == spans.count - 1
+                let tail = last && !final ? span.frameCount % Int64(buffer.frameCapacity) : 0
+                try write(until: span.endFrame - tail, from: source)
+                if last { break }
+                spanIndex += 1
+            }
+        }
+
+        private func write(until end: Int64, from source: Int32?) throws {
+            guard let writer, let samples = buffer.mutableAudioBufferList.pointee.mBuffers.mData else {
+                throw RecoveryStore.error("Missing encoding buffer", directory: directory)
+            }
+            while cursor < end {
+                let frames = Int(min(end - cursor, Int64(buffer.frameCapacity)))
                 let byteCount = frames * channels * MemoryLayout<Float>.size
-                if compactOffset != nil {
-                    try Self.readAll(into: samples, count: byteCount, from: sourceFD,
-                                     offset: Self.headerBytes + offset * Int64(channels * 4), directory: directory)
+                if let source {
+                    try readAll(into: samples, count: byteCount, from: source,
+                                offset: headerBytes + compactOffset * Int64(channels * 4), directory: directory)
                     let floats = UnsafeBufferPointer(start: samples.assumingMemoryBound(to: Float.self),
                                                      count: frames * channels)
-                    guard floats.allSatisfy(\.isFinite) else { throw error("Committed audio contains nonfinite samples") }
+                    guard floats.allSatisfy(\.isFinite) else {
+                        throw RecoveryStore.error("Committed audio contains nonfinite samples", directory: directory)
+                    }
+                    compactOffset += Int64(frames)
                 } else {
                     memset(samples, 0, byteCount)
                 }
                 buffer.frameLength = AVAudioFrameCount(frames)
-                try writer!.write(from: buffer)
-                remaining -= Int64(frames)
-                offset += Int64(frames)
+                try writer.write(from: buffer)
+                cursor += Int64(frames)
             }
         }
-        var cursor: Int64 = 0
-        var compactOffset: Int64 = 0
-        for span in manifest.spans {
-            try writeFrames(span.startFrame - cursor, compactOffset: nil)
-            try writeFrames(span.frameCount, compactOffset: compactOffset)
-            compactOffset += span.frameCount
-            cursor = span.endFrame
+
+        func finish(_ source: Int32, manifest: Manifest) throws {
+            try append(source, spans: manifest.spans, final: true)
+            guard compactOffset == manifest.audioFrames, cursor <= manifest.timelineFrames else {
+                throw RecoveryStore.error("Encoded track diverged from the checkpoint", directory: directory)
+            }
+            try write(until: manifest.timelineFrames, from: nil)
+            writer = nil
+            try validateTrack(url, channels: channels, frames: manifest.timelineFrames, directory: directory)
         }
-        try writeFrames(manifest.timelineFrames - cursor, compactOffset: nil)
-        writer = nil
+    }
+
+    private static func validateTrack(_ url: URL, channels: Int, frames: Int64, directory: URL) throws {
         let encodedFD = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard encodedFD >= 0 else { throw error("Cannot reopen encoded audio") }
+        guard encodedFD >= 0 else { throw error("Cannot reopen encoded audio", directory: directory) }
         defer { close(encodedFD) }
-        try Self.sync(encodedFD, directory: directory)
+        try sync(encodedFD, directory: directory)
         let reader = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: true)
-        guard reader.processingFormat.channelCount == channels,
-              reader.processingFormat.sampleRate == Self.sampleRate,
-              reader.length > 0, abs(reader.length - manifest.timelineFrames) <= (aac ? 4_096 : 0) else {
-            throw error("Encoded audio has an unexpected format or duration")
+        let capacity: AVAudioFrameCount = 8_192
+        guard reader.processingFormat.channelCount == channels, reader.processingFormat.sampleRate == sampleRate,
+              reader.length > 0, abs(reader.length - frames) <= (channels == 2 ? 4_096 : 0),
+              let buffer = AVAudioPCMBuffer(pcmFormat: reader.processingFormat, frameCapacity: capacity) else {
+            throw error("Encoded audio has an unexpected format or duration", directory: directory)
         }
         try reader.read(into: buffer, frameCount: AVAudioFrameCount(min(Int64(capacity), reader.length)))
-        guard buffer.frameLength > 0 else { throw error("Encoded audio cannot be decoded") }
+        guard buffer.frameLength > 0 else { throw error("Encoded audio cannot be decoded", directory: directory) }
         reader.framePosition = max(0, reader.length - Int64(capacity))
         try reader.read(into: buffer, frameCount: capacity)
-        guard buffer.frameLength > 0 else { throw error("The encoded audio tail cannot be decoded") }
+        guard buffer.frameLength > 0 else { throw error("The encoded audio tail cannot be decoded", directory: directory) }
     }
 
     private func requireWritable() throws {

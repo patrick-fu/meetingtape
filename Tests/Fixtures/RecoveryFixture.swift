@@ -20,6 +20,45 @@ import Foundation
             try store.append(stereo: stereo, rawMicrophone: microphone, at: frame)
         }
         try append(at: 0)
+        snapshot.elapsedSeconds = 2
+        try store.checkpoint(snapshot)
+        let partial = directory.appendingPathComponent("verification.partial.m4a")
+        let microphone = directory.appendingPathComponent("verification.partial.caf")
+        let deadline = DispatchTime.now() + .seconds(5)
+        func liveInode(_ url: URL) -> ino_t {
+            var info = stat()
+            while lstat(url.path, &info) != 0 || info.st_size == 0 {
+                guard DispatchTime.now() < deadline else { fatalError("live encoding did not start") }
+                usleep(10_000)
+            }
+            return info.st_ino
+        }
+        let audioInode = liveInode(partial)
+        let microphoneInode = liveInode(microphone)
+        if CommandLine.arguments.count == 3 {
+            let mode = CommandLine.arguments[2]
+            let out = directory.deletingLastPathComponent()
+            if mode == "discard" { try FileManager.default.removeItem(at: partial) }
+            if mode == "discard-raw" { try FileManager.default.removeItem(at: microphone) }
+            try append(at: mode == "gap" ? 144_000 : 48_000)
+            snapshot.elapsedSeconds = mode == "gap" ? 5 : 2.046875
+            snapshot.state = .stopping
+            try store.checkpoint(snapshot)
+            for name in ["audio.caf", "microphone.caf", "manifest.json"] {
+                try FileManager.default.copyItem(at: directory.appendingPathComponent(name), to: out.appendingPathComponent(name))
+            }
+            snapshot.state = .finalizing
+            let saved = try store.finalize(snapshot, outputDirectory: out)
+            var output = stat(), raw = stat()
+            guard let path = saved.outputPath, lstat(path, &output) == 0,
+                  let rawPath = saved.rawOutputPath, lstat(rawPath, &raw) == 0,
+                  (output.st_ino == audioInode) == (mode != "discard"),
+                  (raw.st_ino == microphoneInode) == (mode != "discard-raw") else {
+                fatalError("unexpected source of the published recording")
+            }
+            FileHandle.standardOutput.write(try JSONEncoder().encode(saved))
+            return
+        }
         try append(at: 144_000)
         snapshot.elapsedSeconds = 5
         try store.checkpoint(snapshot)

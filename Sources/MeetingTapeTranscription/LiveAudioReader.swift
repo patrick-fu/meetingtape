@@ -44,7 +44,7 @@ final class LiveAudioReader {
     private(set) var committedFrame: Int64 = 0
     private(set) var available = true
     private(set) var state: RecordingState = .recording
-    var sealed: Bool { [.finalizing, .completed, .failed].contains(state) }
+    var sealed: Bool { cursor >= committedFrame && [.finalizing, .completed, .failed].contains(state) }
 
     init(snapshot: SessionSnapshot, startFrame: Int64, source: TranscriptSource = .merged, maximumBacklogFrames: Int64? = 480_000) {
         sessionID = snapshot.sessionID
@@ -162,6 +162,11 @@ final class LiveAudioReader {
         if let maximumBacklogFrames, committedFrame - cursor > maximumBacklogFrames { throw TranscriptionFailure("字幕连接过慢，录音继续。请重新连接字幕。") }
         if descriptor < 0 {
             descriptor = open(directory.appendingPathComponent("audio.caf").path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            if descriptor < 0, errno == ENOENT || errno == ENOTDIR {
+                available = false
+                clearManifestCache()
+                return nil
+            }
             guard descriptor >= 0 else { throw TranscriptionFailure("无法读取已提交录音，录音继续。") }
         }
         var info = stat()

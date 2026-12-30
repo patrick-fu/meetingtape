@@ -42,3 +42,30 @@ import Testing
         #expect(abs(mean - expected) < 0.04)
     }
 }
+
+@Test func fastExportKeepsBothCaptionReadersOpenUntilTheirLastFrame() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let recovery = root.appendingPathComponent("recovery")
+    try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var snapshot = SessionSnapshot(recoveryPath: recovery.path)
+    snapshot.state = .recording
+    let writer = try RecoveryStore(directory: recovery, keepRaw: false, snapshot: snapshot)
+    let readers = [TranscriptSource.system, .microphone].map {
+        LiveAudioReader(snapshot: snapshot, startFrame: 0, source: $0)
+    }
+    try writer.append(stereo: Array(repeating: Float(0.12), count: 96_000), rawMicrophone: nil, at: 0)
+    snapshot.elapsedSeconds = 1
+    try writer.checkpoint(snapshot)
+    snapshot.state = .finalizing
+    try writer.checkpoint(snapshot)
+    for reader in readers { #expect(try reader.readCommitted()?.count == 9_600) }
+    let completed = try writer.finalize(snapshot, outputDirectory: root)
+    for reader in readers {
+        #expect(try reader.readCommitted() == nil)
+        #expect(!reader.sealed)
+        while try reader.readFinal(completed) != nil {}
+        #expect(reader.cursor == 48_000)
+        #expect(reader.sealed)
+    }
+}
