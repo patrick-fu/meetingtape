@@ -9,11 +9,13 @@ private final class TestStream: CaptureStream, @unchecked Sendable {
     private var chunks: [CapturedAudio] = []
     private var switched = false
     private var callbackError = MTCaptureNoError
+    private var receivedAudio: Bool
     private var configurationChanged = false
     private let onStop: @Sendable (TestStream) -> String?
     let began = DispatchSemaphore(value: 0)
 
-    init(onStop: @escaping @Sendable (TestStream) -> String? = { _ in nil }) {
+    init(receivedAudio: Bool = true, onStop: @escaping @Sendable (TestStream) -> String? = { _ in nil }) {
+        self.receivedAudio = receivedAudio
         self.onStop = onStop
     }
 
@@ -22,13 +24,15 @@ private final class TestStream: CaptureStream, @unchecked Sendable {
     func status() -> MTStreamStatus {
         lock.withLock {
             MTStreamStatus(callbackError: callbackError, secondsSinceCallback: 0,
-                           receivedAudio: true, configurationChanged: configurationChanged)
+                           receivedAudio: receivedAudio, configurationChanged: configurationChanged)
         }
     }
     func needsRefresh() -> Bool { lock.withLock { switched || configurationChanged } }
     func stop() -> String? { onStop(self) }
 
     func markSwitch(_ value: Bool) { lock.withLock { switched = value } }
+    func markConfigurationChanged(_ value: Bool) { lock.withLock { configurationChanged = value } }
+    func setReceivedAudio(_ value: Bool) { lock.withLock { receivedAudio = value } }
     func setError(_ error: MTCaptureCallbackError, configurationChanged: Bool = false) {
         lock.withLock {
             callbackError = error
@@ -36,9 +40,9 @@ private final class TestStream: CaptureStream, @unchecked Sendable {
         }
     }
     func append(_ source: AudioSource, sample: Float, generation: UInt64 = 1,
-                hostTime: UInt64 = 1, count: Int = 1) {
+                hostTime: UInt64 = 1, sampleRate: Double = 48_000, count: Int = 1) {
         lock.withLock {
-            chunks.append(CapturedAudio(source: source, hostTime: hostTime, sampleRate: 48_000,
+            chunks.append(CapturedAudio(source: source, hostTime: hostTime, sampleRate: sampleRate,
                                         channels: 1, generation: generation, samples: Array(repeating: sample, count: count)))
         }
     }
@@ -448,4 +452,134 @@ private func waitForSession(for duration: Duration, _ condition: () -> Bool) asy
     #expect(apmDegradations.isEmpty)
     #expect(realInterruptions.isEmpty)
     #expect(maxGap < 2.0) // Well below the 3.5s preservation watchdog budget!
+}
+
+
+@Test func configurationChangeTriggersImmediateReconnectFromHealthPoll() throws {
+    let oldMic = TestStream()
+    let newMic = TestStream()
+    let capture = AudioCapture { source, generation in
+        source == .system ? TestStream() : (generation == 1 ? oldMic : newMic)
+    }
+    defer { capture.stop() }
+
+    try capture.start()
+    oldMic.markConfigurationChanged(true)
+    #expect(!capture.health().microphoneAvailable)
+    try #require(newMic.began.wait(timeout: .now() + .seconds(1)) == .success)
+    try waitForCapture { capture.health().microphoneAvailable }
+    #expect(capture.health().fatalError == nil)
+}
+
+@Test func startupRecoversFromBluetoothConfigurationChangeWhileSystemAudioExceedsTwoSeconds() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-bt-startup-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let system = TestStream()
+    let oldMic = TestStream(receivedAudio: false)
+    let newMic = TestStream(receivedAudio: false)
+    let releaseReplacement = CaptureGate()
+    let capture = AudioCapture(stopWait: .milliseconds(100)) { source, generation in
+        if source == .system { return system }
+        if generation == 1 { return oldMic }
+        releaseReplacement.block(for: .seconds(5))
+        return newMic
+    }
+    let session = RecordingSession(capture: capture, startupTimeout: 5)
+    defer { releaseReplacement.open(); _ = try? session.stop() }
+
+    let feeder = Task.detached(priority: .high) {
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let ticksPerFrame = (1.0 / 48_000.0) / (Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000.0)
+        var nextSystemFrame: Int64 = 0
+        let origin = mach_absolute_time()
+        while !Task.isCancelled {
+            let now = mach_absolute_time()
+            let target = Int64(Double(now >= origin ? now - origin : 0) / ticksPerFrame)
+            while nextSystemFrame + 480 <= target {
+                let hostTime = origin + UInt64(Double(nextSystemFrame) * ticksPerFrame)
+                system.append(.system, sample: 0.15, hostTime: hostTime, count: 480)
+                nextSystemFrame += 480
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    let startTask = Task.detached {
+        try session.start(RecordingConfiguration(outputDirectory: root.path))
+    }
+
+    try await waitForSession(for: .seconds(1)) { oldMic.began.wait(timeout: .now()) == .success }
+    oldMic.markConfigurationChanged(true)
+    try await releaseReplacement.waitForEntry()
+    try await Task.sleep(for: .milliseconds(2250))
+    releaseReplacement.open()
+    try await waitForSession(for: .seconds(1)) { newMic.began.wait(timeout: .now()) == .success }
+    newMic.setReceivedAudio(true)
+    newMic.append(.microphone, sample: 0.1, generation: 2, hostTime: mach_absolute_time(), sampleRate: 16_000, count: 320)
+
+    let started = try await startTask.value
+    #expect(started.state == .recording)
+    #expect(started.systemAvailable)
+    #expect(started.microphoneAvailable)
+
+    for _ in 0..<6 {
+        newMic.append(.microphone, sample: 0.2, generation: 2, hostTime: mach_absolute_time(), sampleRate: 16_000, count: 320)
+        try await Task.sleep(for: .milliseconds(20))
+    }
+
+    feeder.cancel()
+    _ = await feeder.result
+    let saved = try session.stop()
+    #expect(saved.state == .completed)
+    let output = try #require(saved.outputPath)
+    #expect(FileManager.default.isReadableFile(atPath: output))
+}
+
+@Test func startupRetriesTransientMicrophoneOpenFailure() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-retry-startup-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let system = TestStream()
+    let mic = TestStream()
+    let capture = AudioCapture(stopWait: .milliseconds(100)) { source, generation in
+        if source == .system { return system }
+        if generation == 1 {
+            throw CaptureOpenFailure(description: "Default microphone changed while capture was starting", cleanupFailed: false)
+        }
+        return mic
+    }
+    let session = RecordingSession(capture: capture, startupTimeout: 3)
+    defer { _ = try? session.stop() }
+
+    let before = ProcessInfo.processInfo.systemUptime
+    let started = try session.start(RecordingConfiguration(outputDirectory: root.path))
+    #expect(started.state == .recording)
+    #expect(ProcessInfo.processInfo.systemUptime - before < 1.5)
+    let saved = try session.stop()
+    #expect(saved.state == .completed)
+}
+
+@Test func startupFailsImmediatelyOnFatalCleanupFailure() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mt-fatal-startup-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let capture = AudioCapture(stopWait: .milliseconds(100)) { source, generation in
+        if source == .system { return TestStream() }
+        if generation == 1 {
+            throw CaptureOpenFailure(description: "failed to clean up broken input", cleanupFailed: true)
+        }
+        Issue.record("Must not retry after cleanupFailed")
+        return TestStream()
+    }
+    let session = RecordingSession(capture: capture, startupTimeout: 5)
+    let before = ProcessInfo.processInfo.systemUptime
+    #expect(throws: MeetingTapeError.self) {
+        _ = try session.start(RecordingConfiguration(outputDirectory: root.path))
+    }
+    #expect(ProcessInfo.processInfo.systemUptime - before < 1.0)
 }

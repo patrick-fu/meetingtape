@@ -175,6 +175,7 @@ private final class SourceCapture: @unchecked Sendable {
     private var retiring = false
     private var reason = "Capture is stopped"
     private var retryAfter = 0.0
+    private var openFailures = 0
     private var fatal: String?
     private var stopTimedOut = false
     private var pending: [CapturedAudio] = []
@@ -192,6 +193,7 @@ private final class SourceCapture: @unchecked Sendable {
             self.receiving = receiving
             reason = "Opening audio capture"
             retryAfter = 0
+            openFailures = 0
             requestUpdate()
         }
     }
@@ -298,6 +300,7 @@ private final class SourceCapture: @unchecked Sendable {
             let accepted = lock.withLock {
                 guard running, run == attempt.run, fatal == nil else { return false }
                 stream = (run, opened)
+                openFailures = 0
                 if receiving { opened.begin() }
                 return true
             }
@@ -311,7 +314,9 @@ private final class SourceCapture: @unchecked Sendable {
                 if (error as? CaptureOpenFailure)?.cleanupFailed == true { fatal = fatal ?? message }
                 if running, run == attempt.run {
                     reason = message
-                    retryAfter = ProcessInfo.processInfo.systemUptime + 1
+                    openFailures += 1
+                    let delay: Double = openFailures == 1 ? 0.15 : (openFailures == 2 ? 0.3 : 1.0)
+                    retryAfter = ProcessInfo.processInfo.systemUptime + delay
                 }
             }
         }
@@ -329,6 +334,10 @@ private final class SourceCapture: @unchecked Sendable {
     func health() -> (reason: String?, fatal: String?) {
         lock.withLock {
             guard running, !retiring, let stream, stream.run == run else {
+                if running, !retiring, stream == nil, fatal == nil, !busy,
+                   ProcessInfo.processInfo.systemUptime >= retryAfter {
+                    requestUpdate()
+                }
                 let timeout = stopTimedOut ? "\(source.rawValue): audio capture retirement did not finish before stop" : nil
                 return (reason, fatal ?? timeout)
             }
@@ -343,9 +352,15 @@ private final class SourceCapture: @unchecked Sendable {
                 }
                 return (callbackFailure(status.callbackError), fatal)
             }
-            if status.configurationChanged { return ("Audio device configuration changed", fatal) }
+            if status.configurationChanged {
+                if !busy { requestUpdate() }
+                return ("Audio device configuration changed", fatal)
+            }
             if source == .microphone {
-                if status.secondsSinceCallback > 3 { return ("Microphone callbacks have stopped", fatal) }
+                if status.secondsSinceCallback > 3 {
+                    if !busy { requestUpdate() }
+                    return ("Microphone callbacks have stopped", fatal)
+                }
                 if !status.receivedAudio { return ("Waiting for the first microphone callback", fatal) }
             }
             return (nil, fatal)

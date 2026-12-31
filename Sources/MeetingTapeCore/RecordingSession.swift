@@ -104,11 +104,13 @@ public final class RecordingSession: @unchecked Sendable {
     private var bothUnavailableSince: Double?
     private var sleepingSince: Double?
     private var assertion: IOPMAssertionID = 0
+    private let startupTimeout: TimeInterval
 
     public convenience init() { self.init(capture: AudioCapture()) }
 
-    init(capture: AudioCapture) {
+    init(capture: AudioCapture, startupTimeout: TimeInterval = 10) {
         self.capture = capture
+        self.startupTimeout = startupTimeout
     }
 
     public func start(_ configuration: RecordingConfiguration) throws -> SessionSnapshot {
@@ -125,20 +127,27 @@ public final class RecordingSession: @unchecked Sendable {
                 try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
                 store = try RecoveryStore(directory: recovery, keepRaw: configuration.keepRawMicrophone, snapshot: initial)
-                try capture.start {
-                    self.clock = SessionClock()
-                    initial.startedAt = ISO8601DateFormatter().string(from: Date())
-                }
-                let deadline = ProcessInfo.processInfo.systemUptime + 3
+                try capture.beginRun()
+                let deadline = ProcessInfo.processInfo.systemUptime + startupTimeout
+                var lastStartupRefresh = ProcessInfo.processInfo.systemUptime
                 var health = capture.health()
                 while (!health.systemAvailable || !health.microphoneAvailable) && health.fatalError == nil && ProcessInfo.processInfo.systemUptime < deadline {
-                    try ingest()
+                    _ = capture.drain()
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - lastStartupRefresh >= 0.05 {
+                        capture.refreshIfNeeded()
+                        lastStartupRefresh = now
+                    }
                     Thread.sleep(forTimeInterval: 0.01)
                     health = capture.health()
                 }
                 guard health.systemAvailable, health.microphoneAvailable, health.fatalError == nil else {
                     throw MeetingTapeError.failure(health.fatalError ?? health.systemReason ?? health.microphoneReason ?? "audio capture is unavailable")
                 }
+                _ = capture.drain()
+                self.clock = SessionClock()
+                self.timeline = CaptureTimeline()
+                initial.startedAt = ISO8601DateFormatter().string(from: Date())
                 initial.state = .recording
                 initial.systemAvailable = true
                 initial.microphoneAvailable = true

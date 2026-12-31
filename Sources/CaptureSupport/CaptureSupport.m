@@ -200,6 +200,9 @@ static OSStatus MTSystemCallback(AudioObjectID device, const AudioTimeStamp *now
         *error = startError.localizedDescription ?: @"Start default microphone failed";
         return NO;
     }
+    if (!engine.isRunning) {
+        atomic_store_explicit(&ring.configurationChanged, true, memory_order_release);
+    }
     AudioDeviceID defaultInput = kAudioObjectUnknown;
     if (MTReadDefaultInput(&defaultInput) != noErr || defaultInput != inputDevice) {
         *error = @"Default microphone changed while capture was starting";
@@ -334,6 +337,9 @@ bool MTStreamNeedsRefresh(MTStreamRef reference) {
         return true;
     }
     if (stream->source == MTCaptureMicrophone) {
+        if (stream->engine && !stream->engine.isRunning) {
+            return true;
+        }
         AudioDeviceID defaultInput = kAudioObjectUnknown;
         return MTReadDefaultInput(&defaultInput) == noErr && defaultInput != stream->inputDevice;
     }
