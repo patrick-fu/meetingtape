@@ -1,5 +1,10 @@
 # Change Log
 
+## v0.6.1 — 2026-12-31
+
+- Fix recording startup failures when Bluetooth headsets switch from playback (A2DP) to voice (HFP) mode. MeetingTape now detects stopped or reconfigured microphone engines immediately, retries transient device-switch open errors, and drains pre-readiness buffers without overflowing the alignment queue.\
+  修复蓝牙耳机在启动录音时从播放模式（A2DP）切到语音模式（HFP）导致的起录失败。现在会立刻感知麦克风引擎停机与配置变更、自动重试切换期的瞬时打开错误，并在双路就绪前持续排空预热缓冲，不再触发对齐队列溢出。
+
 ## v0.6.0 — 2026-12-31
 
 - Long recordings finish saving sooner. MeetingTape encodes audio in the background after it has been written to disk. If encoding falls behind, the original audio is still available to finish the export.\
