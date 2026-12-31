@@ -6,6 +6,22 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>MeetingTape</title>
         <item>
+            <title>0.6.1</title>
+            <pubDate>Thu, 31 Dec 2026 17:46:01 +0800</pubDate>
+            <link>https://patrick-fu.github.io/meetingtape/</link>
+            <sparkle:version>20</sparkle:version>
+            <sparkle:shortVersionString>0.6.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## v0.6.1 — 2026-12-31
+
+- Fix recording startup failures when Bluetooth headsets switch from playback (A2DP) to voice (HFP) mode. MeetingTape now detects stopped or reconfigured microphone engines immediately, retries transient device-switch open errors, and drains pre-readiness buffers without overflowing the alignment queue.\
+  修复蓝牙耳机在启动录音时从播放模式（A2DP）切到语音模式（HFP）导致的起录失败。现在会立刻感知麦克风引擎停机与配置变更、自动重试切换期的瞬时打开错误，并在双路就绪前持续排空预热缓冲，不再触发对齐队列溢出。
+
+]]></description>
+            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.6.1/MeetingTape-0.6.1-arm64.dmg" length="10309501" type="application/octet-stream" sparkle:edSignature="skGHLx9+C1UDhEhpQ7THp3+xgAl0O4RBj0Y2NNg5rurCQMlorNBaqBNEWkjL2ACJ26A5iPGY+xAGn6psOE1yBQ=="/>
+        </item>
+        <item>
             <title>0.6.0</title>
             <pubDate>Thu, 31 Dec 2026 00:17:30 +0800</pubDate>
             <link>https://patrick-fu.github.io/meetingtape/</link>
@@ -45,29 +61,9 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ]]></description>
             <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.2/MeetingTape-0.5.2-arm64.dmg" length="10234626" type="application/octet-stream" sparkle:edSignature="qb74s9wsww5WxI7fJSWLWZC7JJ49rvqRaBUDUBzCdSXzVXYMS2EwqJWPWkJQfyLt5EqlXF3u5Pyc811ilGUQDw=="/>
         </item>
-        <item>
-            <title>0.5.1</title>
-            <pubDate>Wed, 16 Dec 2026 16:10:32 +0800</pubDate>
-            <link>https://patrick-fu.github.io/meetingtape/</link>
-            <sparkle:version>17</sparkle:version>
-            <sparkle:shortVersionString>0.5.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[## v0.5.1 — 2026-12-16
-
-- MeetingTape now checks for updates every eight hours by default and waits for you to select Install Update before downloading. If you turned off automatic checks, they stay off.\
-  MeetingTape 默认每 8 小时检查一次更新，只有在你选择「安装更新」后才下载安装包。如果之前关了自动检查，这个设置会保留。
-- Look for “有更新” in the menu bar to review a new version. If recording or another task interrupts a scheduled check, MeetingTape checks again when idle.\
-  菜单栏出现「有更新」时，点开即可查看新版本。录音或其他任务期间错过的自动检查，会在空闲后补查。
-- Use Remind Me Later or Skip This Version to control reminders. You can still find a skipped release by checking manually.\
-  可以选择「稍后提醒我」或「跳过这个版本」。手动检查更新时，仍可看到跳过的版本。
-
-]]></description>
-            <enclosure url="https://github.com/patrick-fu/meetingtape/releases/download/v0.5.1/MeetingTape-0.5.1-arm64.dmg" length="10241732" type="application/octet-stream" sparkle:edSignature="+dl4JB00/d6A/r927rK3Ni/dVNswE3bcnVFc9jAcY5FhRw4f447/H3N7vdvd3hPN8vCLF2HWY4sCMz2qAlIvBw=="/>
-        </item>
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: YJ3K+JHHK+WzI9bM0dhuzQFqURhkXKT+Q9NmL6yEy/8qYk918pVQqav4FLlWmaoZ+Br/tV4GsAxn6Z31EICoDg==
-length: 5853
+edSignature: 8SwZyqo28CdJ54pDzWpNKgZJS3ny455CgjAaB+2YklpCTBBiIpWEe1NTsOlug+8f6UMOeBZbPn74gGt9m7xzBw==
+length: 5555
 -->
